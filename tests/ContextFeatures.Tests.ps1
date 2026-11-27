@@ -135,14 +135,14 @@ Describe 'Temporary status messages' -Tag Contract {
     It 'restores configured blocks when the message expires and clears explicitly' {
         $path = Join-Path $TestDrive 'messages.txt'
         Enable-StatusLine -Block Host -IconSet None -Style Plain -Target File -OutputPath $path -IntervalMilliseconds 100
-        Wait-RefreshCondition { (Test-Path $path) -and (Get-Content $path -Raw) -match [regex]::Escape([Environment]::MachineName) }
+        Wait-RefreshCondition { (Test-Path $path) -and (Read-TestStatusFile -Path $path) -match [regex]::Escape([Environment]::MachineName) }
         [StatusLine.StatusBar]::ShowMessage('Temporary context', 1000)
-        Wait-RefreshCondition { (Get-Content $path -Raw) -match 'Temporary context' }
-        Wait-RefreshCondition { (Get-Content $path -Raw) -notmatch 'Temporary context' -and (Get-Content $path -Raw) -match [regex]::Escape([Environment]::MachineName) }
+        Wait-RefreshCondition { (Read-TestStatusFile -Path $path) -match 'Temporary context' }
+        Wait-RefreshCondition { (Read-TestStatusFile -Path $path) -notmatch 'Temporary context' -and (Read-TestStatusFile -Path $path) -match [regex]::Escape([Environment]::MachineName) }
         [StatusLine.StatusBar]::ShowMessage('Clear this', 60000)
-        Wait-RefreshCondition { (Get-Content $path -Raw) -match 'Clear this' }
+        Wait-RefreshCondition { (Read-TestStatusFile -Path $path) -match 'Clear this' }
         [StatusLine.StatusBar]::ClearMessage()
-        Wait-RefreshCondition { (Get-Content $path -Raw) -notmatch 'Clear this' }
+        Wait-RefreshCondition { (Read-TestStatusFile -Path $path) -notmatch 'Clear this' }
         { [StatusLine.StatusBar]::ShowMessage('invalid', 0) } | Should -Throw
     }
 
@@ -153,10 +153,10 @@ Describe 'Temporary status messages' -Tag Contract {
         $complete = $updater.GetMethod('CommandCompleted', [Reflection.BindingFlags]'Static,NonPublic')
         $ownerId = [runspace]::DefaultRunspace.InstanceId
         $null = $complete.Invoke($null, @($ownerId, 1, [timespan]::FromSeconds(2)))
-        Wait-RefreshCondition { (Test-Path $path) -and (Get-Content $path -Raw) -match 'Failed \(1\) in 2.0s' }
+        Wait-RefreshCondition { (Test-Path $path) -and (Read-TestStatusFile -Path $path) -match 'Failed \(1\) in 2.0s' }
         [StatusLine.StatusBar]::ClearMessage()
         $null = $complete.Invoke($null, @($ownerId, 0, [timespan]::FromMilliseconds(1999)))
-        Wait-RefreshCondition { (Get-Content $path -Raw) -match [regex]::Escape([Environment]::MachineName) }
-        (Get-Content $path -Raw) | Should -Not -Match 'Completed'
+        Wait-RefreshCondition { (Read-TestStatusFile -Path $path) -match [regex]::Escape([Environment]::MachineName) }
+        (Read-TestStatusFile -Path $path) | Should -Not -Match 'Completed'
     }
 }
