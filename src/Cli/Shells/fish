@@ -63,6 +63,94 @@ if not set -q _statusline_session[1]
 end
 
 if test $_statusline_start_ok -eq 1
+    set -g _statusline_editor_active 0
+    set -g _statusline_editor_repaint 0
+    set -g _statusline_editor_revision 0
+    set -g _statusline_editor_frame ''
+    set -g _statusline_editor_supported 0
+    set -g _statusline_editor_cursor -1
+    # Fish has no post-edit event. A private worker pulse asks the foreground
+    # reader to sample its own buffer; bindings and terminal input stay untouched.
+    function _statusline_editor_tick
+        if test $_statusline_editor_active -ne 1; or test $_statusline_editor_repaint -eq 1
+            return
+        end
+        commandline --paging-mode; and return
+        commandline --search-mode; and return
+        set -l cursor (commandline --cursor 2>/dev/null); or return
+        set -l line (commandline --current-buffer | string collect --no-trim-newlines)
+        set -l words (commandline --current-process --cut-at-cursor --tokenize)
+        set -l current_command ''
+        if test (count $words) -gt 0
+            set current_command $words[1]
+        else
+            set current_command (commandline --current-token)
+        end
+        # Follow declared completion wrappers (including Fish aliases), never
+        # execute a function or evaluate command text to discover its target.
+        for depth in 1 2 3 4 5 6 7 8
+            functions --query "$current_command"; or break
+            set -l wrapped (functions "$current_command" | string match --groups-only --regex '^function [^ ]+ .*--wraps=([^ ]+)')
+            test (count $wrapped) -gt 0; or break
+            set current_command (string unescape -- "$wrapped[1]")
+        end
+        set current_command (path basename -- "$current_command")
+        set -l mode ''
+        if string match -q '*vi*' -- "$fish_key_bindings"
+            set mode INSERT
+            test "$fish_bind_mode" != default; or set mode NORMAL
+        end
+        set -l jobs (jobs --pid | count)
+        if test "$line" != "$_statusline_editor_line"; or test "$cursor" != "$_statusline_editor_cursor"; or test "$mode" != "$_statusline_editor_mode"; or test "$jobs" != "$_statusline_editor_jobs"; or test "$COLUMNS" != "$_statusline_editor_width"; or test "$PWD" != "$_statusline_editor_path"; or test "$current_command" != "$_statusline_editor_command"
+            set -g _statusline_editor_revision (math $_statusline_editor_revision + 1)
+            printf '%s\0' "$_statusline_editor_revision" "$line" "$cursor" "$mode" "$jobs" "$current_command" "$COLUMNS" "$PWD" "$_statusline_editor_revision" 2>/dev/null >"$_statusline_editor_input"; or return
+            set -g _statusline_editor_line "$line"
+            set -g _statusline_editor_cursor "$cursor"
+            set -g _statusline_editor_mode "$mode"
+            set -g _statusline_editor_jobs "$jobs"
+            set -g _statusline_editor_width "$COLUMNS"
+            set -g _statusline_editor_path "$PWD"
+            set -g _statusline_editor_command "$current_command"
+        end
+        set -l frame ''
+        set -l revision ''
+        begin
+            read -z revision; and read -z frame
+        end 2>/dev/null <"$_statusline_editor_output"; or return
+        test "$revision" = "$_statusline_editor_revision"; or return
+        if test "$frame" != "$_statusline_editor_frame"
+            set -g _statusline_editor_frame "$frame"
+            set -g _statusline_editor_repaint 1
+            commandline --function repaint
+        end
+    end
+
+    if test __STATUSLINE_HINTS__ = 1
+        if functions --handlers | string match --invert '*_statusline_editor_signal*' | string match --quiet --regex 'SIGUSR1'
+            printf '%s\n' 'statusline: Fish live hints disabled because SIGUSR1 already has a handler.' >&2
+        else
+            function _statusline_editor_signal --on-signal USR1
+                _statusline_editor_tick
+            end
+            set -g _statusline_editor_supported 1
+        end
+    end
+
+    function _statusline_editor_begin
+        set -g _statusline_editor_active 0
+        set -g _statusline_editor_cursor -1
+        test $_statusline_editor_supported -eq 1; or return
+        set -l options --session "$_statusline_session" --parent-pid $fish_pid --shell fish
+        test -z "$_statusline_config"; or set -a options --config "$_statusline_config"
+        test -z "$_statusline_status_file"; or set -a options --status-file "$_statusline_status_file"
+        set -l paths ("$_statusline_executable" watch-editor $options)
+        if test $status -eq 0; and test (count $paths) -eq 2
+            set -g _statusline_editor_input $paths[1]
+            set -g _statusline_editor_output $paths[2]
+            set -g _statusline_editor_active 1
+        end
+    end
+
     if test __STATUSLINE_TRANSIENT__ = 1
         set -l parts (string split . $version)
         if test $parts[1] -gt 4; or begin; test $parts[1] -eq 4; and test $parts[2] -ge 1; end
@@ -91,12 +179,16 @@ if test $_statusline_start_ok -eq 1
         end 2>/dev/null >"$_statusline_input"; or return 1
         set -l response
         begin
-            read -z response; and read -z -g _statusline_prefix; and read -z -g _statusline_reply
+            while read -z response; and read -z -g _statusline_prefix; and read -z -g _statusline_reply
+                test "$response" = update; or break
+            end
         end 2>/dev/null <"$_statusline_output"; or return 1
         test "$response" = ok
     end
 
     function _statusline_execute --on-event fish_preexec
+        set -g _statusline_editor_active 0
+        set -g _statusline_editor_repaint 0
         if test -n "$_statusline_input"
             if _statusline_call command-start 0 '' "$argv[1]"
             printf '%s%s' "$_statusline_prefix" "$_statusline_reply"
@@ -113,6 +205,17 @@ if test $_statusline_start_ok -eq 1
 
     function fish_prompt
         set -l last_status $status
+        if test $_statusline_editor_repaint -eq 1
+            set -g _statusline_editor_repaint 0
+            set -l current_cursor (commandline --cursor)
+            set -l current_buffer (commandline --current-buffer | string collect --no-trim-newlines)
+            if test "$current_cursor" = "$_statusline_editor_cursor"; and test "$current_buffer" = "$_statusline_editor_line"
+                printf '%s' "$_statusline_editor_frame"
+            else
+                printf '%s' "$_statusline_editor_base_frame"
+            end
+            return
+        end
         set -l command prompt
         if contains -- --final-rendering $argv; and test __STATUSLINE_TRANSIENT__ = 1
             set command transient
@@ -128,7 +231,12 @@ if test $_statusline_start_ok -eq 1
                     _statusline_call $command $last_status "$duration" ''; or true
                 end
             end
+            set -g _statusline_editor_frame "$_statusline_reply"
+            set -g _statusline_editor_base_frame "$_statusline_reply"
             printf '%s%s' "$_statusline_prefix" "$_statusline_reply"
+            if test __STATUSLINE_HINTS__ = 1; and test "$command" = prompt
+                _statusline_editor_begin
+            end
             return
         end
         set -l options --session "$_statusline_session" --parent-pid $fish_pid --shell fish --cwd "$PWD" --width $COLUMNS --status $last_status
@@ -141,6 +249,11 @@ if test $_statusline_start_ok -eq 1
         if set -q CMD_DURATION; and test "$CMD_DURATION" -ge 0
             set -a options --duration-ms "$CMD_DURATION"
         end
-        "$_statusline_executable" $command $options
+        set -g _statusline_editor_frame ("$_statusline_executable" $command $options | string collect --no-trim-newlines)
+        set -g _statusline_editor_base_frame "$_statusline_editor_frame"
+        printf '%s' "$_statusline_editor_frame"
+        if test __STATUSLINE_HINTS__ = 1; and test "$command" = prompt
+            _statusline_editor_begin
+        end
     end
 end

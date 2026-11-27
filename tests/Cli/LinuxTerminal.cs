@@ -26,14 +26,14 @@ internal sealed class LinuxTerminal : IDisposable {
             .ToDictionary(entry => (string)entry.Key, entry => (string?)entry.Value);
         environment["TERM"] = term;
         environment["TERM_PROGRAM"] = termProgram;
-        environment["LC_ALL"] = "C.UTF-8";
+        environment["LC_ALL"] = OperatingSystem.IsMacOS() ? "en_US.UTF-8" : "C.UTF-8";
         using var env = new NativeStrings(environment.Select(pair => pair.Key + "=" + pair.Value));
         Native.SpawnActions actions = default;
         Native.SpawnAttributes attributes = default;
         Check(Native.posix_spawn_file_actions_init(ref actions));
         Check(Native.posix_spawnattr_init(ref attributes));
         try {
-            Check(Native.posix_spawnattr_setflags(ref attributes, 0x80)); // POSIX_SPAWN_SETSID
+            Check(Native.posix_spawnattr_setflags(ref attributes, OperatingSystem.IsMacOS() ? (short)0x400 : (short)0x80)); // POSIX_SPAWN_SETSID
             Check(Native.posix_spawn_file_actions_addclose(ref actions, master));
             Check(Native.posix_spawn_file_actions_addclose(ref actions, slave));
             Check(Native.posix_spawn_file_actions_addopen(ref actions, 0, slaveName, 2, 0)); // O_RDWR
@@ -48,14 +48,14 @@ internal sealed class LinuxTerminal : IDisposable {
             _ = Native.close(slave);
         }
         // Nonblocking master lets every wait have a fixed deadline.
-        Check(Native.fcntl(master, 4, Native.fcntl(master, 3, 0) | 0x800));
+        Check(Native.fcntl(master, 4, Native.fcntl(master, 3, 0) | (OperatingSystem.IsMacOS() ? 0x4 : 0x800)));
         Resize(180);
         _ = ReadFor(300);
     }
 
     internal void Resize(ushort width) {
         var size = new Native.WindowSize { Rows = 30, Columns = width };
-        if (Native.ioctl(master, 0x5414, ref size) != 0) { throw new IOException("PTY resize failed."); }
+        if (Native.ioctl(master, OperatingSystem.IsMacOS() ? 0x80087467u : 0x5414u, ref size) != 0) { throw new IOException("PTY resize failed."); }
     }
 
     internal void Send(string text) {

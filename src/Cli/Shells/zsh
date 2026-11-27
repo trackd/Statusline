@@ -22,27 +22,21 @@ if [[ -z ${_statusline_loaded-} ]]; then
         fi
     }
     _statusline_connect() {
-        local -a options candidate
+        local -a options
         options=(--parent-pid "$$")
         [[ -z $_statusline_config ]] || options+=(--config "$_statusline_config")
         [[ -z $_statusline_status_file ]] || options+=(--status-file "$_statusline_status_file")
-        if [[ __STATUSLINE_CHANNEL__ == 1 ]]; then
-            if (( _statusline_edit_fd >= 0 )); then
-                zle -F $_statusline_edit_fd 2>/dev/null
-                exec {_statusline_edit_fd}<&-
-                exec {_statusline_write_fd}>&-
-            fi
-            candidate=("${(@f)$("$_statusline_executable" channel "${options[@]}")}")
-            [[ $? == 0 && ${#candidate} == 3 && ${candidate[1]} =~ ^[0-9a-fA-F]{32}$ ]] || return 1
-            _statusline_session=$candidate[1]
-            _statusline_input=$candidate[2]
-            _statusline_output=$candidate[3]
-            exec {_statusline_write_fd}>"$_statusline_input" || return 1
-            exec {_statusline_edit_fd}<"$_statusline_output" || return 1
-        else
-            _statusline_session=$("$_statusline_executable" start "${options[@]}") &&
-                [[ $_statusline_session =~ ^[0-9a-fA-F]{32}$ ]] || return 1
+        if (( _statusline_edit_fd >= 0 )); then
+            zle -F $_statusline_edit_fd 2>/dev/null
+            exec {_statusline_edit_fd}<&-
+            exec {_statusline_write_fd}>&-
         fi
+        # Zsh owns both pipe ends; no /proc paths or platform-specific FIFO are needed.
+        coproc { exec "$_statusline_executable" serve "${options[@]}"; }
+        exec {_statusline_write_fd}>&p || return 1
+        exec {_statusline_edit_fd}<&p || return 1
+        IFS= read -r -d '' -t 5 -u $_statusline_edit_fd _statusline_session &&
+            [[ $_statusline_session =~ ^[0-9a-fA-F]{32}$ ]]
     }
     typeset -g _statusline_session
     if _statusline_connect; then
@@ -70,7 +64,7 @@ if [[ -z ${_statusline_loaded-} ]]; then
             _statusline_prefix=''
             shift
             _statusline_ownership
-            if [[ -n $_statusline_input ]]; then
+            if (( _statusline_edit_fd >= 0 )); then
                 local name result text=''
                 [[ $command == command-start && ${1-} == --command ]] && text=$2
                 {

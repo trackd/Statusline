@@ -84,6 +84,7 @@ internal static class Program {
                 .Replace("__STATUSLINE_STATUS_FILE__", Quote(statusFile ?? string.Empty, shell), StringComparison.Ordinal)
                 .Replace("__STATUSLINE_ENVIRONMENT__", string.Join(' ', SessionProtocol.ShellVariables), StringComparison.Ordinal)
                 .Replace("__STATUSLINE_CHANNEL__", OperatingSystem.IsLinux() && Directory.Exists("/proc/self/fd") ? "1" : "0", StringComparison.Ordinal)
+                .Replace("__STATUSLINE_HINTS__", options.EnableHints.Length > 0 || options.Left.Concat(options.Right).Concat(options.Center).Any(block => block.Settings.Commands.Length > 0) ? "1" : "0", StringComparison.Ordinal)
                 .Replace("__STATUSLINE_TRANSIENT__", options.Transient ? "1" : "0", StringComparison.Ordinal);
             Console.Write(script);
             return 0;

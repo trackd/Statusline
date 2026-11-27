@@ -6,7 +6,7 @@ using System.Text;
 
 namespace StatusLine.Cli;
 
-internal sealed class SessionWorker : IDisposable {
+internal sealed partial class SessionWorker : IDisposable {
     private readonly string session;
     private readonly int parentPid;
     private readonly string? config;
@@ -37,6 +37,8 @@ internal sealed class SessionWorker : IDisposable {
     private long previousEditorRevision = -1;
     private StreamWriter? shellWriter;
     private readonly SemaphoreSlim shellWriteGate = new(1, 1);
+    private bool watchEditor;
+    private EditorMailbox? editorMailbox;
 
     internal SessionWorker(string session, int parentPid, string? config, string? statusFile, bool shellPipes = false) {
         if (shellPipes && !OperatingSystem.IsLinux()) { throw new ArgumentException("Shell pipe channels currently require Linux."); }
@@ -264,8 +266,17 @@ internal sealed class SessionWorker : IDisposable {
         }
 
         Program.ValidateRequest(request);
+        if (request.Command == "watch-editor") {
+            if (OperatingSystem.IsWindows() || request.Shell != "fish") {
+                throw new ArgumentException("Editor notifications require a Unix Fish session.");
+            }
+            watchEditor = true;
+            editorMailbox ??= new EditorMailbox();
+            response.Output = editorMailbox.InputPath + "\n" + editorMailbox.OutputPath + "\n";
+            return response;
+        }
         if (request.Command == "edit") {
-            if (!cachedPrompt || request.Shell != "zsh" || request.InputRevision < 0 || request.InputCursor < 0 || request.InputCursor > (request.CommandLine?.Length ?? 0)) {
+            if ((!cachedPrompt && request.Shell != "fish") || request.Shell is not ("zsh" or "fish") || request.InputRevision < 0 || request.InputCursor < 0 || request.InputCursor > (request.CommandLine?.Length ?? 0)) {
                 throw new ArgumentException("Invalid editor snapshot or unsupported transport.");
             }
             editorSnapshot = request;
@@ -283,6 +294,7 @@ internal sealed class SessionWorker : IDisposable {
         if (request.Command is "prompt" or "command-start" or "transient") { editorSnapshot = null; }
         var profile = ShellIntegrationProfile.ResolveForShell(options.ShellIntegration, request.ExternalIntegration);
         if (request.Command == "command-start") {
+            watchEditor = false;
             generation++;
             activity.Touch();
             executing = true;
@@ -352,6 +364,14 @@ internal sealed class SessionWorker : IDisposable {
                 SessionResponse? editorUpdate = null;
                 long frameGeneration;
                 lock (gate) {
+                    // Fish invokes its own foreground commandline/repaint API. The worker
+                    // never reads terminal input or writes into the editor's display area.
+                    if (watchEditor && !executing && Kill(parentPid, OperatingSystem.IsMacOS() ? 30 : 10) != 0) {
+                        watchEditor = false;
+                    }
+                    if (watchEditor && !executing && snapshot is { } editorBase && editorMailbox?.Read(editorBase) is { } editorRequest) {
+                        editorMailbox.Write(Handle(editorRequest));
+                    }
                     if (snapshot is { } observed && hostOutput is not null && terminalError is null) {
                         int width = hostOutput.Width(observed.Width);
                         if (width != observed.Width) {
@@ -398,7 +418,10 @@ internal sealed class SessionWorker : IDisposable {
                     }
                 }
 
-                if (editorUpdate is not null) { await WriteShellResponse(editorUpdate, lifetime.Token).ConfigureAwait(false); }
+                if (editorUpdate is not null) {
+                    if (editorMailbox is { } mailbox) { mailbox.Write(editorUpdate); }
+                    else { await WriteShellResponse(editorUpdate, lifetime.Token).ConfigureAwait(false); }
+                }
 
                 if (statusFile is not null && fileFrame is not null &&
                     (fileFrame != previousFileFrame || fileError is not null || !File.Exists(statusFile))) {
@@ -428,6 +451,10 @@ internal sealed class SessionWorker : IDisposable {
         prompt.Dispose();
         statusLine.Dispose();
         transientPrompt.Dispose();
+        editorMailbox?.Dispose();
         shellWriteGate.Dispose();
     }
+
+    [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static partial int Kill(int processId, int signal);
 }

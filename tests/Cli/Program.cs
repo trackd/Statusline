@@ -24,6 +24,12 @@ internal static partial class Program {
         }
         if (args is ["--parity-unit-tests"]) { ParityUnitCases(); return ParityReport("cli-parity-unit.json"); }
         if (args is ["--zsh-hints-test", string hintsBinary]) { binary = Path.GetFullPath(hintsBinary); Case("ZshLiveHintsPreserveInputAndBindings", ZshLiveHints); return ParityReport("cli-zsh-hints.json"); }
+        if (args is ["--fish-hints-test", string fishHintsBinary]) {
+            binary = Path.GetFullPath(fishHintsBinary);
+            Case("FishLiveHintsPreserveInputCompletionAndBindings", FishLiveHints);
+            Case("FishLiveHintsPreserveExistingSignalHandlers", FishSignalHandlers);
+            return ParityReport("cli-fish-hints.json");
+        }
         if (args is ["--parity-integration-tests", string parityBinary]) {
             binary = Path.GetFullPath(parityBinary);
             Case("ArgumentAndConfigurationErrors", InvalidInput);
@@ -86,6 +92,9 @@ internal static partial class Program {
             if (Environment.UserName == "root" && File.Exists("/usr/bin/su")) { Case("SuIdentityAndPrivateSessionBoundary", SuIdentity); }
             Case("ZshPtyAndTransient", () => Shell("zsh"));
             Case("FishPty", () => Shell("fish"));
+            Case("ZshLiveHintsPreserveInputAndBindings", ZshLiveHints);
+            Case("FishLiveHintsPreserveInputCompletionAndBindings", FishLiveHints);
+            Case("FishLiveHintsPreserveExistingSignalHandlers", FishSignalHandlers);
             Case("InstalledHooksInRealShells", InstalledHooks);
             Case("HostWritableIdleResizeAndStop", HostWritable);
             Case("HostWritableRejectsUnsupportedTerminal", HostWritableUnsupported);
@@ -95,6 +104,9 @@ internal static partial class Program {
             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STATUSLINE_UPSTREAM_INTEGRATION_ROOT"))) {
                 Case("UpstreamShellIntegrationsCoexistInEitherLoadOrder", UpstreamIntegration);
             }
+        }
+        else if (OperatingSystem.IsMacOS()) {
+            Case("ZshLiveHintsPreserveInputAndBindings", ZshLiveHints);
         }
         else {
             Console.WriteLine("Linux/glibc PTY cases are not run on this host; CLI/worker cases run on every OS.");

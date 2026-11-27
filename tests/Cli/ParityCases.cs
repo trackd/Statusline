@@ -193,4 +193,105 @@ internal static partial class Program {
         string output = terminal.ReadFor(1200);
         Check(StatusFrames(output).Length > 0, "Resize did not wake paused statusline: " + output);
     }
+
+    private static void FishLiveHints() {
+        using var fixture = new Fixture();
+        BlockSettings hint = HintFixture();
+        fixture.Configure(new {
+            Left = new[] { "Directory" }, EnableHints = new[] { new { hint.Executable, hint.Arguments, hint.Commands, hint.IntervalMilliseconds } },
+            Style = "Plain", IconSet = "None", ShellIntegration = "None", Symbol = " __STATUSLINE_READY__ ",
+        });
+        using var terminal = new LinuxTerminal("fish", fixture.Path);
+        string bindings = Path.Combine(fixture.Path, "bindings.before");
+        terminal.Send("bind --user > " + Quote(bindings) + "\n");
+        _ = terminal.ReadFor(400);
+        string init = terminal.Command(Quote(binary) + " init fish --config " + Quote(fixture.Config) + " | source");
+        _ = terminal.ReadFor(500);
+        string mailboxFile = Path.Combine(fixture.Path, "mailbox-path");
+        _ = terminal.Command("printf '%s' $_statusline_editor_input > " + Quote(mailboxFile));
+        string mailboxPath = File.ReadAllText(mailboxFile);
+        if (!OperatingSystem.IsWindows()) {
+            var publicAccess = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+            Check((File.GetUnixFileMode(Path.GetDirectoryName(mailboxPath)!) & publicAccess) == 0, "Editor mailbox directory is not private.");
+            Check((File.GetUnixFileMode(mailboxPath) & publicAccess) == 0, "Editor input is not private.");
+        }
+        _ = terminal.ReadFor(700);
+        File.WriteAllText(mailboxPath, "999\0partial");
+        string output = Plain(terminal.ReadFor(600));
+        Check(!output.Contains("statusline:", StringComparison.Ordinal), "Partial mailbox write broke the worker: " + output);
+        terminal.Send("tool argument");
+        output = Plain(terminal.ReadFor(2000));
+        Check(output.Contains("HINT:13:tool argument", StringComparison.Ordinal), "Fish did not show a live hint: " + init + output);
+        Check(!output.Contains("argument<newline>", StringComparison.Ordinal), "Fish added a newline to the input snapshot: " + output);
+        terminal.Send("\x03");
+        _ = terminal.ReadFor(400);
+        _ = terminal.Command("alias tt tool");
+        terminal.Send("tt argument");
+        output = Plain(terminal.ReadFor(1500));
+        Check(output.Contains("HINT:11:tt argument", StringComparison.Ordinal), "Fish alias hint did not resolve its declared wrapper: " + output);
+        terminal.Send("\x01\x0b");
+        _ = terminal.ReadFor(600);
+        string multiline = "tool '😀first\nsecond'";
+        terminal.Send("\x1b[200~" + multiline + "\x1b[201~");
+        output = Plain(terminal.ReadFor(2000));
+        Check(output.Contains("HINT:" + multiline.Length + ":tool '😀first<newline>second'", StringComparison.Ordinal), "Fish multiline snapshot mismatch: " + output);
+        Check(!output.Contains("second'<newline>", StringComparison.Ordinal), "Fish added a trailing newline to multiline input: " + output);
+        terminal.Send("\x01");
+        output = Plain(terminal.ReadFor(900));
+        int lineStart = multiline.LastIndexOf('\n') + 1;
+        Check(output.Contains("HINT:" + lineStart + ":tool '😀first<newline>second'", StringComparison.Ordinal), "Fish cursor-only edits did not refresh hints: " + output);
+        terminal.Resize(96);
+        output = Plain(terminal.ReadFor(900));
+        Check(output.Contains("HINT:", StringComparison.Ordinal), "Fish idle resize lost its hint: " + output);
+        terminal.Send("\x03");
+        output = Plain(terminal.ReadFor(1000));
+        Check(output.Contains("__STATUSLINE_READY__", StringComparison.Ordinal) && !output.Contains("HINT:", StringComparison.Ordinal), "Fish cancellation retained the hint: " + output);
+        terminal.Send("tool --slow old");
+        _ = terminal.ReadFor(100);
+        terminal.Send("\x01\x0btool latest");
+        output = Plain(terminal.ReadFor(2000));
+        Check(output.Contains("HINT:11:tool latest", StringComparison.Ordinal) && !output.Contains("HINT:15:tool --slow old", StringComparison.Ordinal), "Fish displayed a stale hint: " + output);
+        terminal.Send("\x03");
+        _ = terminal.ReadFor(500);
+        string saved = Path.Combine(fixture.Path, "buffer");
+        _ = terminal.Command("bind \\cg 'commandline --current-buffer > " + Quote(saved) + "'");
+        terminal.Send("tool 'unfinished");
+        _ = terminal.ReadFor(700);
+        terminal.Send("\x07");
+        _ = terminal.ReadFor(300);
+        Check(File.ReadAllText(saved).TrimEnd('\n') == "tool 'unfinished", "Fish changed incomplete input.");
+        terminal.Send("\x03");
+        _ = terminal.ReadFor(400);
+        _ = terminal.Command("complete --command tool --no-files --arguments 'alpha beta gamma delta'");
+        terminal.Send("tool ");
+        _ = terminal.ReadFor(800);
+        terminal.Send("\t");
+        output = Plain(terminal.ReadFor(800));
+        Check(output.Contains("alpha", StringComparison.Ordinal) && output.Contains("beta", StringComparison.Ordinal), "Fish completion pager did not open: " + output);
+        output = Plain(terminal.ReadFor(900));
+        Check(!output.Contains("__STATUSLINE_READY__", StringComparison.Ordinal) && !output.Contains("HINT:", StringComparison.Ordinal), "Live hints repainted the completion pager: " + output);
+        terminal.Send("\x1b");
+        _ = terminal.ReadFor(200);
+        terminal.Send("\x03");
+        _ = terminal.ReadFor(500);
+        _ = terminal.Command("bind --erase \\cg; bind --user > " + Quote(bindings + ".after"));
+        Check(File.ReadAllText(bindings) == File.ReadAllText(bindings + ".after"), "Fish keybindings changed.");
+        _ = terminal.Command(Quote(binary) + " stop --session $_statusline_session");
+        Check(!Directory.Exists(Path.GetDirectoryName(mailboxPath)), "Editor mailbox survived worker shutdown.");
+    }
+
+    private static void FishSignalHandlers() {
+        using var fixture = new Fixture();
+        fixture.Configure(new { Left = new[] { "Directory" }, EnableHints = new[] { "git" }, Symbol = " __STATUSLINE_READY__ ", ShellIntegration = "None" });
+        using var terminal = new LinuxTerminal("fish", fixture.Path);
+        string trace = Path.Combine(fixture.Path, "signal.trace");
+        terminal.Send("function existing_signal --on-signal USR1; printf received >> " + Quote(trace) + "; end\n");
+        _ = terminal.ReadFor(400);
+        string output = Plain(terminal.Command(Quote(binary) + " init fish --config " + Quote(fixture.Config) + " | source"));
+        Check(output.Contains("SIGUSR1 already has a handler", StringComparison.Ordinal), "Fish silently claimed an existing signal handler: " + output);
+        _ = terminal.Command("kill -USR1 $fish_pid");
+        Check(File.ReadAllText(trace) == "received", "Fish's existing signal handler changed.");
+        _ = terminal.Command(Quote(binary) + " stop --session $_statusline_session");
+    }
 }

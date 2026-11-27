@@ -202,12 +202,21 @@ are literal, without wildcards or parent-directory traversal. SSH markers are in
 worker starts. GitDetailed shares Git's collection cache and shows separate working/index change
 types, stash count and active repository operations.
 
-### Live Zsh hints and asynchronous prompts
+### Live hints in Zsh and Fish
 
-The Linux Zsh channel adapter observes ZLE input and receives asynchronous frames from the persistent
-worker. It updates hints and completed providers without Enter, preserves bindings and lets ZLE
-handle syntax highlighting, predictions and multiline redisplay. There is at most one edit request
-in flight; newer input replaces unsent work and outdated replies cannot repaint the current buffer.
+Zsh uses a persistent coprocess and ZLE hooks on Linux and macOS. It updates hints and completed
+providers without Enter, preserves bindings and lets ZLE handle syntax highlighting, predictions
+and multiline redisplay. There is at most one edit request in flight; newer input replaces unsent
+work and outdated replies cannot repaint the current buffer.
+
+Fish uses a foreground signal handler to sample its buffer about every 250 milliseconds. It exchanges
+snapshots with the worker through an owner-private mailbox, without launching a process per refresh
+or changing keybindings. Completion pagers and history search pause hint updates. Replies carry input
+revisions so an old result cannot replace the hint for newer input. Declared Fish completion wrappers,
+including aliases, resolve to their target command. The mailbox is removed when the worker stops.
+
+Fish live hints require SIGUSR1 to be unused by another signal handler. If it is already in use,
+StatusLine prints a message and keeps prompt-boundary updates, preserving the existing handler.
 Hints append to the right group and automatically use a two-row prompt.
 
 ```json
@@ -251,10 +260,10 @@ changes invalidate old results; the interval applies while input remains unchang
 terminal sanitization applies to output. Custom blocks can also appear in ordinary groups by
 omitting Commands. A nonzero exit or timeout is reported through provider rendering/diagnostics.
 
-Jobs and ViMode currently receive live facts from the Linux Zsh editor adapter. RunningCommand is
+Jobs and ViMode receive live facts from the Zsh and Fish editor adapters. RunningCommand is
 available in a live statusline with UpdateDuringCommand enabled and clears at the next prompt.
-Bash/Fish and the macOS request/client transport retain prompt-boundary behavior; they do not yet
-send live editor snapshots. The PowerShell module leaves input assistance to PSReadLine and shell completion.
+Bash retains prompt-boundary behavior and does not send live editor snapshots. The PowerShell module
+leaves input assistance to PSReadLine and shell completion.
 
 ## Live status bar
 
