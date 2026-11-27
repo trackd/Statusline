@@ -11,6 +11,7 @@ internal sealed class PSReadLineRepaint {
     private readonly Func<object?> getSingleton;
     private readonly Action<object> finishRepaint;
     private readonly Func<object, int>? initialRow;
+    private readonly Func<object, int>? synchronizedInitialRow;
     private readonly Func<object, bool>? isEditing;
     private object? singleton;
 
@@ -24,6 +25,12 @@ internal sealed class PSReadLineRepaint {
             editor).Compile();
         if (type.GetField("_initialY", Instance) is { } row && row.FieldType == typeof(int)) {
             initialRow = Expression.Lambda<Func<object, int>>(Expression.Field(instance, row), editor).Compile();
+            if (type.GetField("_handlePotentialResizing", Instance) is { FieldType: var resizingType } resizing && resizingType == typeof(bool) &&
+                type.GetMethod("RecomputeInitialCoords", Instance, [typeof(bool)]) is { ReturnType: var returnType } recompute && returnType == typeof(void)) {
+                synchronizedInitialRow = Expression.Lambda<Func<object, int>>(
+                    Expression.Block(Expression.Assign(Expression.Field(instance, resizing), Expression.Constant(true)),
+                        Expression.Call(instance, recompute, Expression.Constant(false)), Expression.Field(instance, row)), editor).Compile();
+            }
         }
         if (type.GetField("_readLineReady", Instance) is { FieldType: var readyType } ready && readyType == typeof(bool) &&
             type.GetField("_inputAccepted", Instance) is { FieldType: var acceptedType } accepted && acceptedType == typeof(bool) &&
@@ -64,12 +71,15 @@ internal sealed class PSReadLineRepaint {
         }
     }
 
-    internal int? GetInitialRow() {
-        if (initialRow is null) {
+    internal int? GetInitialRow(bool synchronize = false) {
+        // A height increase can restore scrollback above the cursor. Reconcile with
+        // PSReadLine's old render data before trusting its saved row for any erasure.
+        Func<object, int>? readRow = synchronize ? synchronizedInitialRow : initialRow;
+        if (readRow is null || (synchronize && !IsEditing())) {
             return null;
         }
         try {
-            return getSingleton() is { } editor ? initialRow(editor) : null;
+            return getSingleton() is { } editor ? readRow(editor) : null;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException) {
             return null;

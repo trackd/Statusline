@@ -318,10 +318,10 @@ public sealed class PromptSession {
     public static bool CanRefreshPrompt(Type editorType) => PSReadLineRepaint.Get(editorType)?.IsEditing() == true;
 
 
-    /// <summary>Uses the editor's saved input row when its character widths cannot be inferred.</summary>
+    /// <summary>Uses the editor's input row, reconciling resize coordinates before idle redraws.</summary>
     public static int? GetEditorPromptRow(Runspace runspace, Type editorType, int firstVisibleRow, int endRow) {
         if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) ||
-            PSReadLineRepaint.Get(editorType)?.GetInitialRow() is not int inputRow) {
+            PSReadLineRepaint.Get(editorType)?.GetInitialRow(synchronize: session.reading) is not int inputRow) {
             return null;
         }
 

@@ -36,6 +36,36 @@ public sealed class PSReadLineRepaintTests {
         Assert.Equal(1, Editor.RenderCount);
     }
 
+    [Fact]
+    public void IdleAnchorReconcilesCoordinatesBeforeReadingTheRow() {
+        Editor.SetState(true, false);
+        Assert.Equal(27, PSReadLineRepaint.Get(typeof(Editor))!.GetInitialRow());
+        Assert.Equal(42, PSReadLineRepaint.Get(typeof(Editor))!.GetInitialRow(synchronize: true));
+        Assert.Equal(0, Editor.RenderCount);
+    }
+
+    [Fact]
+    public void FailedCoordinateReconciliationNeverReturnsTheStaleAnchor() {
+        Editor.SetState(true, false);
+        Editor.ThrowDuringResize = true;
+        Assert.Null(PSReadLineRepaint.Get(typeof(Editor))!.GetInitialRow(synchronize: true));
+        Editor.SetState(true, false);
+        Assert.Equal(42, PSReadLineRepaint.Get(typeof(Editor))!.GetInitialRow(synchronize: true));
+    }
+
+    [Fact]
+    public void AcceptedInputUsesSavedCoordinatesWithoutIdleReconciliation() {
+        Editor.SetState(true, true);
+        Assert.Equal(27, PSReadLineRepaint.Get(typeof(Editor))!.GetInitialRow());
+        Assert.Null(PSReadLineRepaint.Get(typeof(Editor))!.GetInitialRow(synchronize: true));
+    }
+
+    [Fact]
+    public void UnknownResizeLayoutDoesNotSupplyAnIdleAnchor() {
+        Assert.Equal(27, PSReadLineRepaint.Get(typeof(LegacyEditor))!.GetInitialRow());
+        Assert.Null(PSReadLineRepaint.Get(typeof(LegacyEditor))!.GetInitialRow(synchronize: true));
+    }
+
     // Mirrors the private fields consumed by the adapter; accessed through compiled reflection.
 #pragma warning disable CS0414
     private sealed class Editor {
@@ -44,14 +74,29 @@ public sealed class PSReadLineRepaintTests {
         private bool _inputAccepted;
         private bool _waitingToRender = true;
         private int _visualSelectionCommandCount;
+        private int _initialY = 27;
+        private bool _handlePotentialResizing;
+        internal static bool ThrowDuringResize { get; set; }
         internal static int RenderCount { get; private set; }
         internal static void SetState(bool ready, bool accepted, int selection = 0) {
             _singleton = new() { _readLineReady = ready, _inputAccepted = accepted, _visualSelectionCommandCount = selection };
             RenderCount = 0;
+            ThrowDuringResize = false;
+        }
+        private void RecomputeInitialCoords(bool isTextBufferUnchanged) {
+            if (ThrowDuringResize || isTextBufferUnchanged) { throw new InvalidOperationException(); }
+            if (_handlePotentialResizing) { _initialY = 42; _handlePotentialResizing = false; }
         }
         private void Render(bool force) {
             if (force && _waitingToRender) { RenderCount++; _waitingToRender = false; }
         }
+    }
+
+    private sealed class LegacyEditor {
+        private static LegacyEditor _singleton = new();
+        private bool _waitingToRender;
+        private int _initialY = 27;
+        private void Render(bool force) { _waitingToRender = !force; }
     }
 #pragma warning restore CS0414
 }
