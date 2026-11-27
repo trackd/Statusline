@@ -194,6 +194,8 @@ internal static partial class Program {
         Check(StatusFrames(output).Length > 0, "Resize did not wake paused statusline: " + output);
     }
 
+    private static bool FishHasLiveSnapshots() => Version.TryParse(Run("fish", null, "--version").Out.Trim().Split(' ')[^1], out Version? version) && version.Major >= 4;
+
     private static void FishLiveHints() {
         using var fixture = new Fixture();
         BlockSettings hint = HintFixture();
@@ -206,6 +208,17 @@ internal static partial class Program {
         terminal.Send("bind --user > " + Quote(bindings) + "\n");
         _ = terminal.ReadFor(400);
         string init = terminal.Command(Quote(binary) + " init fish --config " + Quote(fixture.Config) + " | source");
+        if (!FishHasLiveSnapshots()) {
+            Check(init.Contains("live Fish hints require Fish 4", StringComparison.Ordinal), "Older Fish did not report the live hint limitation: " + init);
+            string handler = Path.Combine(fixture.Path, "signal-handler");
+            _ = terminal.Command("functions --query _statusline_editor_signal; printf '%s' $status > " + Quote(handler));
+            Check(File.ReadAllText(handler) == "1", "Live hint signal handler was installed on an unsupported reader.");
+            _ = terminal.Command("bind --user > " + Quote(bindings + ".after"));
+            Check(File.ReadAllText(bindings) == File.ReadAllText(bindings + ".after"), "Older Fish keybindings changed.");
+            Check(Plain(terminal.Command("printf 'LEGACY-PROMPT-WORKS\\n'")).Contains("LEGACY-PROMPT-WORKS", StringComparison.Ordinal), "Older Fish lost its prompt.");
+            _ = terminal.Command(Quote(binary) + " stop --session $_statusline_session");
+            return;
+        }
         _ = terminal.ReadFor(500);
         string mailboxFile = Path.Combine(fixture.Path, "mailbox-path");
         _ = terminal.Command("printf '%s' $_statusline_editor_input > " + Quote(mailboxFile));
@@ -289,7 +302,7 @@ internal static partial class Program {
         terminal.Send("function existing_signal --on-signal USR1; printf received >> " + Quote(trace) + "; end\n");
         _ = terminal.ReadFor(400);
         string output = Plain(terminal.Command(Quote(binary) + " init fish --config " + Quote(fixture.Config) + " | source"));
-        Check(output.Contains("SIGUSR1 already has a handler", StringComparison.Ordinal), "Fish silently claimed an existing signal handler: " + output);
+        Check(output.Contains(FishHasLiveSnapshots() ? "SIGUSR1 already has a handler" : "live Fish hints require Fish 4", StringComparison.Ordinal), "Fish silently claimed an existing signal handler: " + output);
         _ = terminal.Command("kill -USR1 $fish_pid");
         Check(File.ReadAllText(trace) == "received", "Fish's existing signal handler changed.");
         _ = terminal.Command(Quote(binary) + " stop --session $_statusline_session");

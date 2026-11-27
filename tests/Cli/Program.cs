@@ -26,7 +26,7 @@ internal static partial class Program {
         if (args is ["--zsh-hints-test", string hintsBinary]) { binary = Path.GetFullPath(hintsBinary); Case("ZshLiveHintsPreserveInputAndBindings", ZshLiveHints); return ParityReport("cli-zsh-hints.json"); }
         if (args is ["--fish-hints-test", string fishHintsBinary]) {
             binary = Path.GetFullPath(fishHintsBinary);
-            Case("FishLiveHintsPreserveInputCompletionAndBindings", FishLiveHints);
+            Case(FishHasLiveSnapshots() ? "FishLiveHintsPreserveInputCompletionAndBindings" : "FishLegacyReaderKeepsPromptAndBindings", FishLiveHints);
             Case("FishLiveHintsPreserveExistingSignalHandlers", FishSignalHandlers);
             return ParityReport("cli-fish-hints.json");
         }
@@ -93,7 +93,7 @@ internal static partial class Program {
             Case("ZshPtyAndTransient", () => Shell("zsh"));
             Case("FishPty", () => Shell("fish"));
             Case("ZshLiveHintsPreserveInputAndBindings", ZshLiveHints);
-            Case("FishLiveHintsPreserveInputCompletionAndBindings", FishLiveHints);
+            Case(FishHasLiveSnapshots() ? "FishLiveHintsPreserveInputCompletionAndBindings" : "FishLegacyReaderKeepsPromptAndBindings", FishLiveHints);
             Case("FishLiveHintsPreserveExistingSignalHandlers", FishSignalHandlers);
             Case("InstalledHooksInRealShells", InstalledHooks);
             Case("HostWritableIdleResizeAndStop", HostWritable);

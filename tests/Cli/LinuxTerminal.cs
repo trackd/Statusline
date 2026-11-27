@@ -8,6 +8,7 @@ namespace StatusLine.Cli.Tests;
 internal sealed class LinuxTerminal : IDisposable {
     private readonly int master;
     private readonly int child;
+    private readonly string slaveName;
     private readonly byte[] buffer = new byte[65536];
     private readonly StringBuilder transcript = new();
 
@@ -15,7 +16,7 @@ internal sealed class LinuxTerminal : IDisposable {
         if (Native.openpty(out master, out int slave, buffer, 0, 0) != 0) {
             throw new IOException("openpty failed.");
         }
-        string slaveName = Encoding.UTF8.GetString(buffer.AsSpan(0, Array.IndexOf(buffer, (byte)0)));
+        slaveName = Encoding.UTF8.GetString(buffer.AsSpan(0, Array.IndexOf(buffer, (byte)0)));
         string[] arguments = shell switch {
             "bash" => ["bash", "--noprofile", "--norc", "-i"],
             "zsh" => ["zsh", "-f", "-i"],
@@ -48,14 +49,24 @@ internal sealed class LinuxTerminal : IDisposable {
             _ = Native.close(slave);
         }
         // Nonblocking master lets every wait have a fixed deadline.
-        Check(Native.fcntl(master, 4, Native.fcntl(master, 3, 0) | (OperatingSystem.IsMacOS() ? 0x4 : 0x800)));
+        Check(Native.SetNonBlocking(master, 1));
         Resize(180);
         _ = ReadFor(300);
     }
 
     internal void Resize(ushort width) {
+        if (OperatingSystem.IsMacOS()) {
+            // Darwin arm64 has a different variadic ioctl ABI. Use the OS's stty
+            // utility rather than treating that vararg as a fixed P/Invoke argument.
+            var start = new System.Diagnostics.ProcessStartInfo("/bin/stty") { RedirectStandardError = true };
+            foreach (string argument in new[] { "-f", slaveName, "rows", "30", "cols", width.ToString(System.Globalization.CultureInfo.InvariantCulture) }) { start.ArgumentList.Add(argument); }
+            using var process = System.Diagnostics.Process.Start(start) ?? throw new IOException("Could not resize PTY.");
+            if (!process.WaitForExit(5000)) { process.Kill(); throw new IOException("PTY resize timed out."); }
+            if (process.ExitCode != 0) { throw new IOException("PTY resize failed: " + process.StandardError.ReadToEnd()); }
+            return;
+        }
         var size = new Native.WindowSize { Rows = 30, Columns = width };
-        if (Native.ioctl(master, OperatingSystem.IsMacOS() ? 0x80087467u : 0x5414u, ref size) != 0) { throw new IOException("PTY resize failed."); }
+        if (Native.ioctl(master, 0x5414u, ref size) != 0) { throw new IOException("PTY resize failed."); }
     }
 
     internal void Send(string text) {
@@ -99,12 +110,17 @@ internal sealed class LinuxTerminal : IDisposable {
 
     public void Dispose() {
         _ = Native.kill(-child, 15);
+        _ = Native.kill(child, 15);
         for (int index = 0; index < 50; index++) {
-            if (Native.waitpid(child, out _, 1) == child) { _ = Native.close(master); return; }
+            if (Native.waitpid(child, out _, 1) != 0) { _ = Native.close(master); return; }
             Thread.Sleep(10);
         }
         _ = Native.kill(-child, 9);
-        Native.waitpid(child, out _, 0);
+        _ = Native.kill(child, 9);
+        for (int index = 0; index < 50; index++) {
+            if (Native.waitpid(child, out _, 1) != 0) { break; }
+            Thread.Sleep(10);
+        }
         _ = Native.close(master);
     }
 
@@ -145,7 +161,8 @@ internal static partial class Native {
     [LibraryImport("libc")] internal static partial int posix_spawnattr_destroy(ref SpawnAttributes attributes);
     [LibraryImport("libc")] internal static partial int posix_spawnattr_setflags(ref SpawnAttributes attributes, short flags);
     [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8)] internal static partial int posix_spawnp(out int pid, string file, ref SpawnActions actions, ref SpawnAttributes attributes, nint argv, nint envp);
-    [LibraryImport("libc", SetLastError = true)] internal static partial int fcntl(int fd, int command, int value);
+    // The bundled runtime shim handles platform-specific variadic fcntl calling conventions.
+    [LibraryImport("System.Native", EntryPoint = "SystemNative_FcntlSetIsNonBlocking", SetLastError = true)] internal static partial int SetNonBlocking(nint fd, int enabled);
     [LibraryImport("libc", SetLastError = true)] internal static partial int ioctl(int fd, nuint request, ref WindowSize size);
     [LibraryImport("libc", SetLastError = true)] internal static partial nint read(int fd, [Out] byte[] data, nuint size);
     [LibraryImport("libc", SetLastError = true)] internal static partial nint write(int fd, byte[] data, nuint size);

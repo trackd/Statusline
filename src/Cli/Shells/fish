@@ -126,7 +126,10 @@ if test $_statusline_start_ok -eq 1
     end
 
     if test __STATUSLINE_HINTS__ = 1
-        if functions --handlers | string match --invert '*_statusline_editor_signal*' | string match --quiet --regex 'SIGUSR1'
+        set -l reader_version (string split . $version)
+        if test "$reader_version[1]" -lt 4
+            printf '%s\n' 'statusline: live Fish hints require Fish 4 or newer; the prompt remains enabled.' >&2
+        else if functions --handlers | string match --invert '*_statusline_editor_signal*' | string match --quiet --regex 'SIGUSR1'
             printf '%s\n' 'statusline: Fish live hints disabled because SIGUSR1 already has a handler.' >&2
         else
             function _statusline_editor_signal --on-signal USR1

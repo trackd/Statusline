@@ -209,14 +209,15 @@ providers without Enter, preserves bindings and lets ZLE handle syntax highlight
 and multiline redisplay. There is at most one edit request in flight; newer input replaces unsent
 work and outdated replies cannot repaint the current buffer.
 
-Fish uses a foreground signal handler to sample its buffer about every 250 milliseconds. It exchanges
+Fish 4+ uses a foreground signal handler to sample its buffer about every 250 milliseconds. It exchanges
 snapshots with the worker through an owner-private mailbox, without launching a process per refresh
 or changing keybindings. Completion pagers and history search pause hint updates. Replies carry input
 revisions so an old result cannot replace the hint for newer input. Declared Fish completion wrappers,
 including aliases, resolve to their target command. The mailbox is removed when the worker stops.
 
-Fish live hints require SIGUSR1 to be unused by another signal handler. If it is already in use,
-StatusLine prints a message and keeps prompt-boundary updates, preserving the existing handler.
+Fish live hints require Fish 4 or newer and SIGUSR1 to be unused by another signal handler. Fish 3.x
+does not update its reader snapshot for signal callbacks. Older Fish, or a shell with SIGUSR1 already
+in use, prints a compatibility message and keeps its existing prompt and keybindings without live hints.
 Hints append to the right group and automatically use a two-row prompt.
 
 ```json
