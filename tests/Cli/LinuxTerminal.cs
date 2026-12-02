@@ -22,6 +22,13 @@ internal sealed class LinuxTerminal : IDisposable {
             "zsh" => ["zsh", "-f", "-i"],
             _ => ["fish", "--no-config", "--interactive"],
         };
+        if (OperatingSystem.IsMacOS()) {
+            // Darwin does not adopt a terminal as the controlling TTY on open, so Ctrl-C would
+            // reach no process group. The test host claims the PTY, then execs the shell.
+            string host = Environment.ProcessPath ?? throw new IOException("No apphost.");
+            arguments = [host, ControllingTerminalArgument, .. arguments];
+            shell = host;
+        }
         using var argv = new NativeStrings(arguments);
         var environment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .ToDictionary(entry => (string)entry.Key, entry => (string?)entry.Value);
@@ -52,6 +59,18 @@ internal sealed class LinuxTerminal : IDisposable {
         Check(Native.SetNonBlocking(master, 1));
         Resize(180);
         _ = ReadFor(300);
+    }
+
+    internal const string ControllingTerminalArgument = "--exec-with-controlling-terminal";
+
+    /// <summary>Runs in the spawned session leader: takes stdin's PTY as controlling terminal, then becomes the shell.</summary>
+    internal static int ExecWithControllingTerminal(string[] command) {
+        // TIOCSCTTY ignores its argument on Darwin, so the variadic ABI does not matter here.
+        _ = Native.ioctl(0, OperatingSystem.IsMacOS() ? 0x20007461u : 0x540Eu, 0);
+        using var argv = new NativeStrings(command);
+        _ = Native.execvp(command[0], argv.Pointer);
+        Console.Error.WriteLine("exec failed: " + Marshal.GetLastPInvokeError());
+        return 127;
     }
 
     internal void Resize(ushort width) {
@@ -174,6 +193,8 @@ internal static partial class Native {
     // The bundled runtime shim handles platform-specific variadic fcntl calling conventions.
     [LibraryImport("System.Native", EntryPoint = "SystemNative_FcntlSetIsNonBlocking", SetLastError = true)] internal static partial int SetNonBlocking(nint fd, int enabled);
     [LibraryImport("libc", SetLastError = true)] internal static partial int ioctl(int fd, nuint request, ref WindowSize size);
+    [LibraryImport("libc", SetLastError = true)] internal static partial int ioctl(int fd, nuint request, nint argument);
+    [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)] internal static partial int execvp(string file, nint argv);
     [LibraryImport("libc", SetLastError = true)] internal static partial nint read(int fd, [Out] byte[] data, nuint size);
     [LibraryImport("libc", SetLastError = true)] internal static partial nint write(int fd, byte[] data, nuint size);
     [LibraryImport("libc")] internal static partial int close(int fd);

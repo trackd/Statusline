@@ -13,6 +13,9 @@ internal static partial class Program {
     private sealed record TestResult(string Name, bool Passed, string? Error);
 
     public static int Main(string[] args) {
+        if (args is [LinuxTerminal.ControllingTerminalArgument, .. var command] && command.Length > 0) {
+            return LinuxTerminal.ExecWithControllingTerminal(command);
+        }
         if (args.Length > 0 && args[0] == "--hint-fixture") {
             using var input = JsonDocument.Parse(Console.In.ReadToEnd());
             string line = input.RootElement.GetProperty("InputLine").GetString() ?? "";
