@@ -8,6 +8,7 @@ namespace StatusLine.Cli.Tests;
 internal sealed class LinuxTerminal : IDisposable {
     private readonly int master;
     private readonly int child;
+    private readonly string slaveName;
     private readonly byte[] buffer = new byte[65536];
     private readonly StringBuilder transcript = new();
 
@@ -15,25 +16,32 @@ internal sealed class LinuxTerminal : IDisposable {
         if (Native.openpty(out master, out int slave, buffer, 0, 0) != 0) {
             throw new IOException("openpty failed.");
         }
-        string slaveName = Encoding.UTF8.GetString(buffer.AsSpan(0, Array.IndexOf(buffer, (byte)0)));
+        slaveName = Encoding.UTF8.GetString(buffer.AsSpan(0, Array.IndexOf(buffer, (byte)0)));
         string[] arguments = shell switch {
             "bash" => ["bash", "--noprofile", "--norc", "-i"],
             "zsh" => ["zsh", "-f", "-i"],
             _ => ["fish", "--no-config", "--interactive"],
         };
+        if (OperatingSystem.IsMacOS()) {
+            // Darwin does not adopt a terminal as the controlling TTY on open, so Ctrl-C would
+            // reach no process group. The test host claims the PTY, then execs the shell.
+            string host = Environment.ProcessPath ?? throw new IOException("No apphost.");
+            arguments = [host, ControllingTerminalArgument, .. arguments];
+            shell = host;
+        }
         using var argv = new NativeStrings(arguments);
         var environment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
             .ToDictionary(entry => (string)entry.Key, entry => (string?)entry.Value);
         environment["TERM"] = term;
         environment["TERM_PROGRAM"] = termProgram;
-        environment["LC_ALL"] = "C.UTF-8";
+        environment["LC_ALL"] = OperatingSystem.IsMacOS() ? "en_US.UTF-8" : "C.UTF-8";
         using var env = new NativeStrings(environment.Select(pair => pair.Key + "=" + pair.Value));
         Native.SpawnActions actions = default;
         Native.SpawnAttributes attributes = default;
         Check(Native.posix_spawn_file_actions_init(ref actions));
         Check(Native.posix_spawnattr_init(ref attributes));
         try {
-            Check(Native.posix_spawnattr_setflags(ref attributes, 0x80)); // POSIX_SPAWN_SETSID
+            Check(Native.posix_spawnattr_setflags(ref attributes, OperatingSystem.IsMacOS() ? (short)0x400 : (short)0x80)); // POSIX_SPAWN_SETSID
             Check(Native.posix_spawn_file_actions_addclose(ref actions, master));
             Check(Native.posix_spawn_file_actions_addclose(ref actions, slave));
             Check(Native.posix_spawn_file_actions_addopen(ref actions, 0, slaveName, 2, 0)); // O_RDWR
@@ -48,14 +56,36 @@ internal sealed class LinuxTerminal : IDisposable {
             _ = Native.close(slave);
         }
         // Nonblocking master lets every wait have a fixed deadline.
-        Check(Native.fcntl(master, 4, Native.fcntl(master, 3, 0) | 0x800));
+        Check(Native.SetNonBlocking(master, 1));
         Resize(180);
         _ = ReadFor(300);
     }
 
+    internal const string ControllingTerminalArgument = "--exec-with-controlling-terminal";
+
+    /// <summary>Runs in the spawned session leader: takes stdin's PTY as controlling terminal, then becomes the shell.</summary>
+    internal static int ExecWithControllingTerminal(string[] command) {
+        // TIOCSCTTY ignores its argument on Darwin, so the variadic ABI does not matter here.
+        _ = Native.ioctl(0, OperatingSystem.IsMacOS() ? 0x20007461u : 0x540Eu, 0);
+        using var argv = new NativeStrings(command);
+        _ = Native.execvp(command[0], argv.Pointer);
+        Console.Error.WriteLine("exec failed: " + Marshal.GetLastPInvokeError());
+        return 127;
+    }
+
     internal void Resize(ushort width) {
+        if (OperatingSystem.IsMacOS()) {
+            // Darwin arm64 has a different variadic ioctl ABI. Use the OS's stty
+            // utility rather than treating that vararg as a fixed P/Invoke argument.
+            var start = new System.Diagnostics.ProcessStartInfo("/bin/stty") { RedirectStandardError = true };
+            foreach (string argument in new[] { "-f", slaveName, "rows", "30", "cols", width.ToString(System.Globalization.CultureInfo.InvariantCulture) }) { start.ArgumentList.Add(argument); }
+            using var process = System.Diagnostics.Process.Start(start) ?? throw new IOException("Could not resize PTY.");
+            if (!process.WaitForExit(5000)) { process.Kill(); throw new IOException("PTY resize timed out."); }
+            if (process.ExitCode != 0) { throw new IOException("PTY resize failed: " + process.StandardError.ReadToEnd()); }
+            return;
+        }
         var size = new Native.WindowSize { Rows = 30, Columns = width };
-        if (Native.ioctl(master, 0x5414, ref size) != 0) { throw new IOException("PTY resize failed."); }
+        if (Native.ioctl(master, 0x5414u, ref size) != 0) { throw new IOException("PTY resize failed."); }
     }
 
     internal void Send(string text) {
@@ -97,14 +127,29 @@ internal sealed class LinuxTerminal : IDisposable {
         throw new IOException("PTY prompt timeout. Transcript: " + transcript);
     }
 
+    internal string ReadUntil(Func<string, bool> condition, int milliseconds = 5000) {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var output = new StringBuilder();
+        while (elapsed.ElapsedMilliseconds < milliseconds) {
+            output.Append(ReadFor(30));
+            if (condition(output.ToString())) { break; }
+        }
+        return output.ToString();
+    }
+
     public void Dispose() {
         _ = Native.kill(-child, 15);
+        _ = Native.kill(child, 15);
         for (int index = 0; index < 50; index++) {
-            if (Native.waitpid(child, out _, 1) == child) { _ = Native.close(master); return; }
+            if (Native.waitpid(child, out _, 1) != 0) { _ = Native.close(master); return; }
             Thread.Sleep(10);
         }
         _ = Native.kill(-child, 9);
-        Native.waitpid(child, out _, 0);
+        _ = Native.kill(child, 9);
+        for (int index = 0; index < 50; index++) {
+            if (Native.waitpid(child, out _, 1) != 0) { break; }
+            Thread.Sleep(10);
+        }
         _ = Native.close(master);
     }
 
@@ -145,8 +190,11 @@ internal static partial class Native {
     [LibraryImport("libc")] internal static partial int posix_spawnattr_destroy(ref SpawnAttributes attributes);
     [LibraryImport("libc")] internal static partial int posix_spawnattr_setflags(ref SpawnAttributes attributes, short flags);
     [LibraryImport("libc", StringMarshalling = StringMarshalling.Utf8)] internal static partial int posix_spawnp(out int pid, string file, ref SpawnActions actions, ref SpawnAttributes attributes, nint argv, nint envp);
-    [LibraryImport("libc", SetLastError = true)] internal static partial int fcntl(int fd, int command, int value);
+    // The bundled runtime shim handles platform-specific variadic fcntl calling conventions.
+    [LibraryImport("System.Native", EntryPoint = "SystemNative_FcntlSetIsNonBlocking", SetLastError = true)] internal static partial int SetNonBlocking(nint fd, int enabled);
     [LibraryImport("libc", SetLastError = true)] internal static partial int ioctl(int fd, nuint request, ref WindowSize size);
+    [LibraryImport("libc", SetLastError = true)] internal static partial int ioctl(int fd, nuint request, nint argument);
+    [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)] internal static partial int execvp(string file, nint argv);
     [LibraryImport("libc", SetLastError = true)] internal static partial nint read(int fd, [Out] byte[] data, nuint size);
     [LibraryImport("libc", SetLastError = true)] internal static partial nint write(int fd, byte[] data, nuint size);
     [LibraryImport("libc")] internal static partial int close(int fd);

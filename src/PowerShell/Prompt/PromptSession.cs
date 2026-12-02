@@ -25,6 +25,11 @@ public sealed class PromptSession {
     private bool transientMarks;
     private string? transientPrompt;
     private int? drawnRows;
+    private int drawnWidth;
+    private bool resizing;
+    private bool reading;
+    private bool idleRefresh;
+    private string? viMode;
     private volatile StatusLineState snapshot = new();
 
     private PromptSession(PromptConfiguration configuration, string? version, SessionState sessionState) {
@@ -44,6 +49,10 @@ public sealed class PromptSession {
         Sessions[runspace.InstanceId] = session;
         try {
             session.installation = ScriptBlock.Create(InstallScript).Invoke(configuration.Transient)[0];
+            session.idleRefresh = session.installation.Properties["IdleRefresh"]?.Value is true;
+            if (session.idleRefresh) {
+                ForegroundRefresh.Attach(runspace.InstanceId, runspace.Events, ForegroundRefresh.Consumer.Prompt);
+            }
         }
         catch {
             Sessions.TryRemove(runspace.InstanceId, out _);
@@ -58,7 +67,10 @@ public sealed class PromptSession {
     internal static bool IsEnabled(Guid owner) => Sessions.ContainsKey(owner);
 
     // The owner has closed: release captured SessionState/closures without executing its shell.
-    internal static void ReleaseOwner(Guid owner) => Sessions.TryRemove(owner, out _);
+    internal static void ReleaseOwner(Guid owner) {
+        Sessions.TryRemove(owner, out _);
+        EditorContext.Clear(owner);
+    }
 
     internal static void Configure(PromptConfiguration configuration) {
         ArgumentNullException.ThrowIfNull(configuration);
@@ -80,6 +92,61 @@ public sealed class PromptSession {
     /// <summary>Used by the existing reader wrapper so transient mode can change without reinstalling it.</summary>
     public static bool IsTransientEnabled(Runspace runspace) =>
         Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) && session.layout.Configuration.Transient;
+
+    /// <summary>Checks for a width change on the foreground reader's idle event.</summary>
+    public static bool BeginResize(Runspace runspace) {
+        if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) || !session.reading || session.transient ||
+            session.drawnWidth == 0) {
+            return false;
+        }
+        int width = Terminal.Width;
+        string? mode = EditorContext.Get(runspace.InstanceId)?.ViMode;
+        if (session.drawnWidth == width && session.viMode == mode) {
+            return false;
+        }
+        session.resizing = true;
+        return true;
+    }
+
+    /// <summary>Tracks whether the original reader currently owns input.</summary>
+    public static void SetReading(Runspace runspace, bool value) {
+        if (Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session)) {
+            session.reading = value;
+            ForegroundRefresh.SetReading(runspace.InstanceId, value);
+        }
+    }
+
+    /// <summary>Redraws the editing prompt after a width or Vi mode change; called from the foreground refresh tick.</summary>
+    internal static void RefreshIdle(Runspace runspace, PSReadLineRepaint editor) {
+        if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) || !session.idleRefresh || !BeginResize(runspace)) {
+            return;
+        }
+        try {
+            if (GetEditorPromptRow(session, editor, Console.WindowTop, Console.BufferHeight) is int row) {
+                Console.SetCursorPosition(0, row);
+                Console.Write("\e[0J");
+                editor.InvokePrompt(row);
+                editor.Repaint();
+            }
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException) {
+            // A cosmetic redraw must never break input; PSReadLine repaints on the next key.
+        }
+        finally {
+            EndResize(runspace);
+        }
+    }
+
+    internal static bool NeedsEditorContext(Guid owner) => Sessions.TryGetValue(owner, out PromptSession? session) &&
+        session.layout.Left.Concat(session.layout.Right).Concat(session.layout.Input).Concat(session.layout.AdditionalBlocks)
+            .Any(block => block.Implementation?.Metadata.Kind == StatusLineBlockKind.ViMode);
+
+    /// <summary>Ends an idle prompt repaint.</summary>
+    public static void EndResize(Runspace runspace) {
+        if (Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session)) {
+            session.resizing = false;
+        }
+    }
     internal static ShellIntegrationFeatures IntegrationFeatures() {
         if (Runspace.DefaultRunspace is not { } runspace || !Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session)) {
             return new();
@@ -109,6 +176,7 @@ public sealed class PromptSession {
     }
     /// <summary>Restores the previous prompt and ReadLine function for this runspace.</summary>
     public static void Disable(Runspace runspace) {
+        EditorContext.Clear(runspace.InstanceId);
         if (Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) && session.installation is not null) {
             string close = session.contourContext?.Close() ?? string.Empty;
             if (session.commandPending && session.layout.Configuration.TerminalProgress) {
@@ -123,6 +191,7 @@ public sealed class PromptSession {
                 WriteOptionalTerminal(close);
             }
 
+            ForegroundRefresh.Detach(runspace.InstanceId, ForegroundRefresh.Consumer.Prompt);
             StatusLineActivity.DetachPromptHooks(session.installation);
             ScriptBlock.Create(UninstallScript).Invoke(session.installation);
             Sessions.TryRemove(runspace.InstanceId, out _);
@@ -140,6 +209,22 @@ public sealed class PromptSession {
 
     /// <summary>Renders the installed prompt from caller-captured success, location, and history.</summary>
     public static string Render(Runspace runspace, bool success, object? exitCode, PathInfo location, HistoryInfo? history, int? errorCount = null, long? invocationHistoryId = null) {
+        int width = Terminal.Width;
+        if (Sessions.TryGetValue(runspace.InstanceId, out PromptSession? resizingSession) &&
+            (resizingSession.resizing || resizingSession.reading)) {
+            var resizeContext = new BlockContext { State = resizingSession.snapshot, IconSet = resizingSession.layout.Configuration.IconSet,
+                PowerShellVersion = resizingSession.version, SlowProviderWait = TimeSpan.Zero };
+            EditorContext? input = EditorContext.Get(runspace.InstanceId);
+            resizeContext = resizeContext with { RunspaceId = runspace.InstanceId, State = resizeContext.State with {
+                ViMode = input?.ViMode,
+            } };
+            string resized = PromptRenderer.Render(resizingSession.layout, resizeContext, width, transient: false);
+            resizingSession.drawnWidth = width;
+            resizingSession.drawnRows = resizingSession.layout.Rows;
+            resizingSession.viMode = input?.ViMode;
+            resizingSession.transientPrompt = PromptRenderer.Render(resizingSession.layout, resizeContext, width, transient: true);
+            return resized;
+        }
         StatusLineActivity.BeginPrompt(runspace.InstanceId);
         StatusLineActivity.PromptReady(runspace.InstanceId);
         if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session)) {
@@ -147,7 +232,7 @@ public sealed class PromptSession {
         }
 
         if (session.transient) {
-            string compact = session.transientPrompt ?? PromptRenderer.Render(session.layout, new BlockContext(), Terminal.Width, transient: true, includeTransientBlocks: false);
+            string compact = session.transientPrompt ?? PromptRenderer.Render(session.layout, new BlockContext(), width, transient: true, includeTransientBlocks: false);
             if (!session.transientMarks) {
                 return compact;
             }
@@ -156,6 +241,7 @@ public sealed class PromptSession {
         }
 
         int? completedCode = null;
+        TimeSpan? completedDuration = null;
         // The prompt wrapper already supplies the location below. Capture only the remaining
         // facts needed by either surface, rather than resolving the same provider path twice.
         SessionFacts facts = (session.layout.RequiredFacts | StatusLineUpdater.RequiredFacts(runspace.InstanceId)) & ~SessionFacts.Location;
@@ -177,6 +263,7 @@ public sealed class PromptSession {
             };
             if (session.commandPending) {
                 completedCode = code;
+                completedDuration = history.Duration;
             }
         }
         else if (session.commandPending) {
@@ -184,15 +271,20 @@ public sealed class PromptSession {
             state = state with { LastExitCode = completedCode };
         }
 
+        // Without a new history entry the snapshot duration belongs to an earlier command.
+        if (completedCode is { } result) {
+            StatusLineUpdater.CommandCompleted(runspace.InstanceId, result, completedDuration);
+        }
         session.commandPending = false;
         session.snapshot = state;
         StatusLineUpdater.UpdateSnapshot(runspace.InstanceId, state);
         StatusLineUpdater.Wake();
         var context = new BlockContext { State = state, IconSet = session.layout.Configuration.IconSet, PowerShellVersion = session.version, SlowProviderWait = TimeSpan.Zero };
-        string prompt = PromptRenderer.Render(session.layout, context, Terminal.Width, transient: false);
+        string prompt = PromptRenderer.Render(session.layout, context, width, transient: false);
         session.drawnRows = session.layout.Rows;
+        session.drawnWidth = width;
         if (session.layout.Configuration.Transient) {
-            session.transientPrompt = PromptRenderer.Render(session.layout, context, Terminal.Width, transient: true);
+            session.transientPrompt = PromptRenderer.Render(session.layout, context, width, transient: true);
         }
 
         // Windows Terminal creates a scrollbar entry at prompt start, even for input that never runs.
@@ -246,11 +338,16 @@ public sealed class PromptSession {
     /// <summary>Returns the cached PSReadLine callback that finishes a deferred repaint, if supported.</summary>
     public static Func<bool>? GetDeferredRepaint(Type editorType) => PSReadLineRepaint.Get(editorType)?.Repaint;
 
-    /// <summary>Uses the editor's saved input row when its character widths cannot be inferred.</summary>
-    public static int? GetEditorPromptRow(Runspace runspace, Type editorType, int firstVisibleRow, int endRow) {
-        if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) ||
-            !session.layout.Configuration.Transient ||
-            PSReadLineRepaint.Get(editorType)?.GetInitialRow() is not int inputRow) {
+    /// <summary>Whether an idle refresh may repaint the editor's current input.</summary>
+    public static bool CanRefreshPrompt(Type editorType) => PSReadLineRepaint.Get(editorType)?.IsEditing() == true;
+
+    /// <summary>Uses the editor's input row, reconciling resize coordinates before idle redraws.</summary>
+    public static int? GetEditorPromptRow(Runspace runspace, Type editorType, int firstVisibleRow, int endRow) =>
+        Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) && PSReadLineRepaint.Get(editorType) is { } editor
+            ? GetEditorPromptRow(session, editor, firstVisibleRow, endRow) : null;
+
+    private static int? GetEditorPromptRow(PromptSession session, PSReadLineRepaint editor, int firstVisibleRow, int endRow) {
+        if (editor.GetInitialRow(synchronize: session.reading) is not int inputRow) {
             return null;
         }
 
@@ -344,6 +441,9 @@ public sealed class PromptSession {
         }
         Set-Item function:global:prompt $prompt
         $readLine = $null
+        # Idle resize redraws run from the shared foreground refresh tick (ForegroundRefresh).
+        $idleRefresh = [bool]($oldReadLine -and $finishRepaint -and -not $options.ScreenReaderModeEnabled -and
+            -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)
         if ($oldReadLine) {
             $readLine = {
                 $runspace = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace
@@ -359,9 +459,11 @@ public sealed class PromptSession {
                     catch { $position = $null }
                 }
                 try {
+                    [StatusLine.PromptSession]::SetReading($runspace, $true)
                     $line = & $oldReadLine
                 }
                 finally {
+                    [StatusLine.PromptSession]::SetReading($runspace, $false)
                     [StatusLine.StatusLineActivity]::EndReadLine($runspace.InstanceId)
                 }
                 if ($null -ne $position -and $null -ne $line -and [Console]::BufferWidth -eq $width) {
@@ -407,7 +509,7 @@ public sealed class PromptSession {
             }.GetNewClosure()
             Set-Item function:global:PSConsoleHostReadLine $readLine
         }
-        [pscustomobject]@{ OldPrompt = $oldPrompt; Prompt = $prompt; OldReadLine = $oldReadLine; ReadLine = $readLine; Options = $options; OldPromptText = $oldPromptText; EmptyPromptText = $emptyPromptText }
+        [pscustomobject]@{ OldPrompt = $oldPrompt; Prompt = $prompt; OldReadLine = $oldReadLine; ReadLine = $readLine; Options = $options; OldPromptText = $oldPromptText; EmptyPromptText = $emptyPromptText; IdleRefresh = $idleRefresh }
         """;
 
     private const string UninstallScript = """

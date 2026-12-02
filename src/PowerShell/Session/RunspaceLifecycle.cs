@@ -30,6 +30,8 @@ internal static class RunspaceLifecycle {
         }
         finally {
             PromptSession.ReleaseOwner(runspace.InstanceId);
+            ForegroundRefresh.Release(runspace.InstanceId);
+            JobCounter.Release(runspace.InstanceId);
             ScriptBlockRuntime.Reset(runspace.InstanceId);
         }
     }

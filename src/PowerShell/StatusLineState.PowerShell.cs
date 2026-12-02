@@ -23,6 +23,9 @@ public sealed partial record StatusLineState {
                 RunspaceCount = facts.HasFlag(SessionFacts.Runspaces) ? LocalRunspaces?.Invoke().Count ?? 0 : 0,
                 FileSystemPath = location?.Provider.Name == "FileSystem" ? location.ProviderPath : null,
                 LastExitCode = facts.HasFlag(SessionFacts.ExitCode) && sessionState.PSVariable.GetValue("global:LASTEXITCODE") is { } raw && LanguagePrimitives.TryConvertTo(raw, out int code) ? code : null,
+                RunningJobCount = facts.HasFlag(SessionFacts.Jobs)
+                    ? JobCounter.Count(System.Management.Automation.Runspaces.Runspace.DefaultRunspace?.InstanceId ?? Guid.Empty, TimeSpan.Zero)
+                    : 0,
             };
         }
         catch (InvalidOperationException) {

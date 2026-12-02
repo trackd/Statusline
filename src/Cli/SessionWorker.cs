@@ -2,10 +2,11 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text;
 
 namespace StatusLine.Cli;
 
-internal sealed class SessionWorker {
+internal sealed partial class SessionWorker : IDisposable {
     private readonly string session;
     private readonly int parentPid;
     private readonly string? config;
@@ -15,7 +16,10 @@ internal sealed class SessionWorker {
     private readonly PromptOptions lineOptions;
     private readonly PreparedPrompt prompt;
     private readonly PreparedPrompt statusLine;
-    private readonly string transientSymbol;
+    private readonly PreparedPrompt transientPrompt;
+    private string? runningCommand;
+    private DateTimeOffset? commandStarted;
+    private int jobCount;
     private long generation;
     private readonly string environmentKey;
     private readonly string configKey;
@@ -28,6 +32,16 @@ internal sealed class SessionWorker {
     private readonly bool shellPipes;
     private string? shellInput;
     private string? shellOutput;
+    private SessionRequest? editorSnapshot;
+    private string? previousEditorFrame;
+    private long previousEditorRevision = -1;
+    private StreamWriter? shellWriter;
+    private readonly SemaphoreSlim shellWriteGate = new(1, 1);
+    private bool watchEditor;
+    private long editorActivity;
+    private int editorPulse;
+    private EditorMailbox? editorMailbox;
+    private bool editorWorkPending;
 
     internal SessionWorker(string session, int parentPid, string? config, string? statusFile, bool shellPipes = false) {
         if (shellPipes && !OperatingSystem.IsLinux()) { throw new ArgumentException("Shell pipe channels currently require Linux."); }
@@ -58,10 +72,14 @@ internal sealed class SessionWorker {
         configKey = SessionProtocol.ConfigKey(config);
         prompt = new(options);
         statusLine = new(lineOptions);
-        transientSymbol = TerminalText.Sanitize(options.TransientSymbol, false);
+        transientPrompt = new(options.TransientView());
     }
 
     internal int Run(bool standardInput = false) {
+        // The worker may share the shell's process group during interactive editing.
+        // Ctrl+C cancels input or the foreground command, not this session service.
+        using PosixSignalRegistration? interrupt = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGINT, static context => context.Cancel = true);
+        using PosixSignalRegistration? quit = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGQUIT, static context => context.Cancel = true);
         using var parent = Process.GetProcessById(parentPid);
         using HostWritableOutput? terminal = options.Target == StatusLineTarget.HostWritable ? new HostWritableOutput() : null;
         hostOutput = terminal;
@@ -144,6 +162,7 @@ internal sealed class SessionWorker {
         using var writer = new StreamWriter(destination, leaveOpen: true) { AutoFlush = true };
         try {
             if (announce) { await writer.WriteAsync(session + "\0").ConfigureAwait(false); }
+            shellWriter = writer;
 
             string[] expectedEnvironment = [.. SessionProtocol.ShellVariables.Select(name => Environment.GetEnvironmentVariable(name) ?? "")];
             while (!lifetime.IsCancellationRequested) {
@@ -163,6 +182,13 @@ internal sealed class SessionWorker {
                 if (request.CommandLine.Length == 0) { request.CommandLine = null; }
 
                 request.ExternalIntegration = (ExternalIntegration)int.Parse((await reader.ReadAsync(timeout.Token).ConfigureAwait(false)).Span, System.Globalization.CultureInfo.InvariantCulture);
+                if (command == "edit") {
+                    request.InputCursor = int.Parse((await reader.ReadAsync(timeout.Token).ConfigureAwait(false)).Span, System.Globalization.CultureInfo.InvariantCulture);
+                    request.InputRevision = long.Parse((await reader.ReadAsync(timeout.Token).ConfigureAwait(false)).Span, System.Globalization.CultureInfo.InvariantCulture);
+                    request.InputMode = await reader.ReadStringAsync(timeout.Token).ConfigureAwait(false);
+                    request.JobCount = int.Parse((await reader.ReadAsync(timeout.Token).ConfigureAwait(false)).Span, System.Globalization.CultureInfo.InvariantCulture);
+                    request.InputCommand = await reader.ReadStringAsync(timeout.Token).ConfigureAwait(false);
+                }
                 bool environmentChanged = false;
                 foreach (string expected in expectedEnvironment) {
                     environmentChanged |= !await reader.MatchesAsync(expected, timeout.Token).ConfigureAwait(false);
@@ -171,18 +197,67 @@ internal sealed class SessionWorker {
                 request.EnvironmentKey = environmentKey;
                 SessionResponse response;
                 lock (gate) {
-                    response = environmentChanged ? new SessionResponse { RestartRequired = true } : Handle(request, cachedPrompt: true);
+                    try {
+                        response = environmentChanged ? new SessionResponse { RestartRequired = true } : Handle(request, cachedPrompt: true);
+                    }
+                    // A rejected editor snapshot (for example a deleted working directory) keeps the session.
+                    // An empty update releases the shell's pending revision without replacing its prompt.
+                    catch (Exception exception) when (command == "edit" && exception is ArgumentException or IOException) {
+                        response = new SessionResponse { InputRevision = request.InputRevision, Output = string.Empty };
+                    }
                 }
 
-                await writer.WriteAsync((response.RestartRequired ? "restart" : response.Error is null ? "ok" : "error") + "\0" +
-                    response.Prelude + "\0" + (response.Error ?? response.Output) + "\0").ConfigureAwait(false);
+                await WriteShellResponse(response, timeout.Token).ConfigureAwait(false);
                 if (response.RestartRequired || command == "stop") { break; }
             }
         }
         catch (Exception exception) when (exception is IOException or OperationCanceledException or ArgumentException or FormatException or OverflowException) {
             if (!lifetime.IsCancellationRequested && exception is not EndOfStreamException) { Console.Error.WriteLine("statusline: " + exception.Message); }
         }
-        finally { lifetime.Cancel(); }
+        finally { shellWriter = null; lifetime.Cancel(); }
+    }
+
+    private async Task WriteShellResponse(SessionResponse response, CancellationToken token) {
+        await shellWriteGate.WaitAsync(token).ConfigureAwait(false);
+        try {
+            if (shellWriter is not { } writer) { return; }
+            string result = response.RestartRequired ? "restart" : response.Error is not null ? "error" : response.InputRevision is not null ? "update" : "ok";
+            string prefix = response.InputRevision?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? response.Prelude;
+            await writer.WriteAsync((result + "\0" + prefix + "\0" + (response.Error ?? response.Output) + "\0").AsMemory(), token).ConfigureAwait(false);
+        }
+        finally { shellWriteGate.Release(); }
+    }
+
+    private void WatchEditor() {
+        watchEditor = true;
+        editorActivity = Stopwatch.GetTimestamp();
+    }
+
+    // Sample every tick (250 ms) while input changes, every 500 ms after 2 s without edits
+    // and once a second after 10 s, so an idle Fish prompt is rarely interrupted.
+    private bool EditorPulseDue() {
+        TimeSpan quiet = Stopwatch.GetElapsedTime(editorActivity);
+        return quiet < TimeSpan.FromSeconds(2) || ++editorPulse % (quiet < TimeSpan.FromSeconds(10) ? 2 : 4) == 0;
+    }
+
+    private static StatusLineState EditorState(SessionRequest request) {
+        string line = request.CommandLine ?? string.Empty;
+        int cursor = 0, characters = 0;
+        foreach (var rune in line.EnumerateRunes()) {
+            if (characters++ >= request.InputCursor) { break; }
+            cursor += rune.Utf16SequenceLength;
+        }
+        return new() { InputLine = line, InputCursor = cursor, InputCommand = request.InputCommand,
+            ViMode = request.InputMode, RunningJobCount = request.JobCount };
+    }
+
+    private string EditorOutput(string text, SessionRequest request) {
+        var profile = ShellIntegrationProfile.ResolveForShell(options.ShellIntegration, request.ExternalIntegration);
+        if (profile.Terminal == "ghostty" && profile.Protocol == ShellIntegration.Osc133) {
+            text = text.Replace("\n", "\n" + Vt.SecondaryPrompt, StringComparison.Ordinal);
+            text = (profile.IsExternal(ExternalIntegration.PromptStart) ? "" : Vt.InputPrompt) + text + profile.CommandStart;
+        }
+        return PromptOutput.ForShell(text, request.Shell);
     }
 
     private SessionResponse Handle(SessionRequest request, bool cachedPrompt = false) {
@@ -200,7 +275,8 @@ internal sealed class SessionWorker {
             RefreshPaused = activity.IsIdle || (executing && !options.UpdateDuringCommand),
         };
         if (request.Command is "ping" or "stop") {
-            response.ProviderErrors = [.. BuiltInRefresh.Diagnostics().Where(entry => entry.IsStale).Select(entry => entry.Name + ": " + entry.LastError)];
+            response.ProviderErrors = [.. BuiltInRefresh.Diagnostics().Where(entry => entry.IsStale).Select(entry => entry.Name + ": " + entry.LastError),
+                .. prompt.Errors, .. statusLine.Errors, .. transientPrompt.Errors];
             return response;
         }
 
@@ -212,17 +288,50 @@ internal sealed class SessionWorker {
         }
 
         Program.ValidateRequest(request);
+        if (request.Command == "watch-editor") {
+            if (OperatingSystem.IsWindows() || request.Shell != "fish") {
+                throw new ArgumentException("Editor notifications require a Unix Fish session.");
+            }
+            editorMailbox ??= new EditorMailbox();
+            WatchEditor();
+            response.Output = editorMailbox.InputPath + "\n" + editorMailbox.OutputPath + "\n";
+            return response;
+        }
+        if (request.Command == "edit") {
+            if ((!cachedPrompt && request.Shell != "fish") || request.Shell is not ("zsh" or "fish") || request.InputRevision < 0 || request.InputCursor < 0 || request.InputCursor > (request.CommandLine?.Length ?? 0)) {
+                throw new ArgumentException("Invalid editor snapshot or unsupported transport.");
+            }
+            editorSnapshot = request;
+            generation++;
+            jobCount = request.JobCount;
+            if (snapshot is not null) { snapshot.Width = request.Width; }
+            activity.Touch();
+            string rendered = prompt.Render(request.Path, request.Width, request.Status, request.Duration, false, wait: false, editor: EditorState(request));
+            editorWorkPending = prompt.HasPendingOutput;
+            previousEditorFrame = rendered;
+            previousEditorRevision = request.InputRevision;
+            response.InputRevision = request.InputRevision;
+            response.Output = EditorOutput(rendered, request);
+            return response;
+        }
+        if (request.Command is "prompt" or "command-start" or "transient") { editorSnapshot = null; }
+        // Fish requests the mailbox once; later prompts resume watching without another process.
+        if (request.Command == "prompt" && request.Shell == "fish" && editorMailbox is not null) { WatchEditor(); }
         var profile = ShellIntegrationProfile.ResolveForShell(options.ShellIntegration, request.ExternalIntegration);
         if (request.Command == "command-start") {
+            watchEditor = false;
             generation++;
             activity.Touch();
             executing = true;
+            runningCommand = request.CommandLine;
+            commandStarted = DateTimeOffset.UtcNow;
             response.Output = Program.CommandStart(profile, request.CommandLine);
             return response;
         }
 
         if (request.Command == "transient") {
-            response.Output = PromptOutput.ForShell(transientSymbol + Vt.Reset, request.Shell);
+            SessionRequest current = snapshot ?? request;
+            response.Output = PromptOutput.ForShell(transientPrompt.Render(current.Path, request.Width, current.Status, current.Duration, false, wait: false), request.Shell);
             return response;
         }
 
@@ -233,7 +342,8 @@ internal sealed class SessionWorker {
         if (request.Command == "statusline") {
             SessionRequest current = snapshot ?? request;
             response.Output = PromptOutput.ForShell(statusLine.Render(current.Path, request.Width,
-                current.Status, current.Duration, true, wait: false), request.Shell);
+                current.Status, current.Duration, true, wait: false,
+                editor: editorSnapshot is { } statusEdit ? EditorState(statusEdit) : null), request.Shell);
             return response;
         }
 
@@ -257,6 +367,8 @@ internal sealed class SessionWorker {
             if (executing) { hostOutput?.Invalidate(); }
 
             executing = false;
+            runningCommand = null;
+            commandStarted = null;
         }
 
         response.Output = PromptOutput.ForShell(text, request.Shell);
@@ -274,31 +386,74 @@ internal sealed class SessionWorker {
                 }
 
                 string? fileFrame = null;
+                SessionResponse? editorUpdate = null;
                 long frameGeneration;
                 lock (gate) {
-                    if (activity.CheckIdle() || (executing && !options.UpdateDuringCommand)) { continue; }
+                    // Fish invokes its own foreground commandline/repaint API. The worker
+                    // never reads terminal input or writes into the editor's display area.
+                    if (watchEditor && !executing && EditorPulseDue() && Kill(parentPid, OperatingSystem.IsMacOS() ? 30 : 10) != 0) {
+                        watchEditor = false;
+                    }
+                    if (watchEditor && !executing && snapshot is { } editorBase && editorMailbox?.Read(editorBase) is { } editorRequest) {
+                        editorActivity = Stopwatch.GetTimestamp();
+                        // A rejected snapshot (for example a deleted working directory) must not end the session.
+                        try { editorMailbox.Write(Handle(editorRequest)); }
+                        catch (Exception exception) when (exception is ArgumentException or IOException) { }
+                    }
+                    if (snapshot is { } observed && hostOutput is not null && terminalError is null) {
+                        int width = hostOutput.Width(observed.Width);
+                        if (width != observed.Width) {
+                            observed.Width = width;
+                            hostOutput.Invalidate();
+                            activity.Touch();
+                        }
+                    }
+                    // Finish publishing input-triggered provider work before idle pauses
+                    // collection; a slow reply must not disappear solely because keys stopped.
+                    bool pendingEditor = editorSnapshot is not null && (editorWorkPending || prompt.HasPendingOutput);
+                    if ((activity.CheckIdle() && !pendingEditor) || (executing && !options.UpdateDuringCommand)) { continue; }
 
                     if (snapshot is not { } current) {
                         continue;
                     }
+                    StatusLineState? editState = editorSnapshot is { } stateEdit ? EditorState(stateEdit) : null;
+                    StatusLineState statusState = (editState ?? new()) with {
+                        RunningCommand = runningCommand, CommandStartedAt = commandStarted, RunningJobCount = jobCount,
+                    };
                     // Warm slow providers without allocating and discarding a prompt frame.
                     prompt.Refresh(current.Path, current.Status, current.Duration);
+                    if (editorSnapshot is { } edit) {
+                        string rendered = prompt.Render(edit.Path, edit.Width, edit.Status, edit.Duration, false, wait: false, editor: editState);
+                        editorWorkPending = prompt.HasPendingOutput;
+                        if (rendered != previousEditorFrame || edit.InputRevision != previousEditorRevision) {
+                            previousEditorFrame = rendered;
+                            previousEditorRevision = edit.InputRevision;
+                            editorUpdate = new() { InputRevision = edit.InputRevision, Output = EditorOutput(rendered, edit) };
+                        }
+                    }
                     frameGeneration = generation;
                     if (statusFile is not null) {
-                        fileFrame = statusLine.Render(current.Path, current.Width, current.Status, current.Duration, true, wait: false);
+                        fileFrame = statusLine.Render(current.Path, current.Width, current.Status, current.Duration, true, wait: false,
+                            editor: statusState);
                     }
 
                     if (hostOutput is not null && terminalError is null) {
                         try {
                             int width = hostOutput.Width(current.Width);
                             string text = fileFrame is not null && width == current.Width ? fileFrame :
-                                statusLine.Render(current.Path, width, current.Status, current.Duration, true, wait: false);
+                                statusLine.Render(current.Path, width, current.Status, current.Duration, true, wait: false,
+                                    editor: statusState);
                             // Keep the atomic terminal write ordered with command-start and
                             // prompt restoration; only filesystem preparation happens outside gate.
                             hostOutput.Write(text, width);
                         }
                         catch (IOException exception) { terminalError = exception.Message; }
                     }
+                }
+
+                if (editorUpdate is not null) {
+                    if (editorMailbox is { } mailbox) { mailbox.Write(editorUpdate); }
+                    else { await WriteShellResponse(editorUpdate, lifetime.Token).ConfigureAwait(false); }
                 }
 
                 if (statusFile is not null && fileFrame is not null &&
@@ -324,4 +479,15 @@ internal sealed class SessionWorker {
             lifetime.Cancel();
         }
     }
+
+    public void Dispose() {
+        prompt.Dispose();
+        statusLine.Dispose();
+        transientPrompt.Dispose();
+        editorMailbox?.Dispose();
+        shellWriteGate.Dispose();
+    }
+
+    [LibraryImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static partial int Kill(int processId, int signal);
 }

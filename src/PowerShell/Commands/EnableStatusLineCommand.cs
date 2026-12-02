@@ -54,6 +54,10 @@ public sealed class EnableStatusLineCommand : PSCmdlet {
     public SwitchParameter UpdateDuringCommand { get; set; }
 
     [Parameter]
+    [ValidateRange(0, int.MaxValue)]
+    public int CompletionMessageThresholdMilliseconds { get; set; }
+
+    [Parameter]
     public TextContrastMode TextContrast { get; set; } = TextContrastMode.Automatic;
 
     [Parameter]
@@ -139,7 +143,8 @@ public sealed class EnableStatusLineCommand : PSCmdlet {
             Target,
             outputPath,
             System.Management.Automation.Runspaces.Runspace.DefaultRunspace.InstanceId,
-            StartColor, EndColor, BlockTimeoutMilliseconds, UpdateDuringCommand.IsPresent, IdleTimeoutSeconds, WeatherLocation, BlendBackground.IsPresent, TextContrast);
+            StartColor, EndColor, BlockTimeoutMilliseconds, UpdateDuringCommand.IsPresent, IdleTimeoutSeconds, WeatherLocation, BlendBackground.IsPresent, TextContrast,
+            CompletionMessageThresholdMilliseconds);
         int previousDepth = DirectoryDisplay.MaximumComponents;
         bool started = false;
         try {

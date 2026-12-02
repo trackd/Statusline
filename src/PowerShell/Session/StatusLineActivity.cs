@@ -9,34 +9,35 @@ public static class StatusLineActivity {
     private static PSEventManager? eventManager;
     private static PSEventSubscriber? idleSubscription;
     private static PSEventSubscriber? exitSubscription;
-    private static PSEventSubscriber? renderSubscription;
+    private static Guid readerOwner;
+    private static Guid installedOwner;
     internal static bool HasReadLineHook => installation?.Properties["ReadLine"]?.Value is not null;
 
-    internal static void Install(Guid owner, PSEventManager events, bool hostOutput) {
+    internal static void Install(Guid owner, PSEventManager events) {
         installation = ScriptBlock.Create(InstallScript).Invoke(owner)[0];
         eventManager = events;
+        installedOwner = owner;
         idleSubscription = events.SubscribeEvent(null, null, "PowerShell.OnIdle", null,
             (sender, arguments) => StatusLineUpdater.OnIdle(owner), true, false);
-        // Script actions run on the subscribing runspace. Delegate handlers can run on worker threads.
-        if (hostOutput) {
-            renderSubscription = events.SubscribeEvent(null, null, "PowerShell.OnIdle", null,
-                ScriptBlock.Create($"[StatusLine.StatusLineActivity]::FlushHost([guid]'{owner}')"), true, false);
-        }
+        ForegroundRefresh.Attach(owner, events, ForegroundRefresh.Consumer.StatusLine);
 
         exitSubscription = events.SubscribeEvent(null, null, "PowerShell.Exiting", null,
             (sender, arguments) => StatusLineUpdater.OnExit(owner), true, false);
     }
 
     internal static void Uninstall(bool restoreFunctions = true) {
+        readerOwner = Guid.Empty;
+        if (restoreFunctions) {
+            ForegroundRefresh.Detach(installedOwner, ForegroundRefresh.Consumer.StatusLine);
+        }
+        else {
+            ForegroundRefresh.Release(installedOwner);
+        }
+        installedOwner = Guid.Empty;
         if (idleSubscription is not null) {
             eventManager?.UnsubscribeEvent(idleSubscription);
         }
 
-        if (renderSubscription is not null) {
-            eventManager?.UnsubscribeEvent(renderSubscription);
-        }
-
-        renderSubscription = null;
         if (exitSubscription is not null) {
             eventManager?.UnsubscribeEvent(exitSubscription);
         }
@@ -80,6 +81,9 @@ public static class StatusLineActivity {
 
     /// <summary>Protects foreground prompt output until the next reader starts.</summary>
     public static void BeginPrompt(Guid runspaceId) {
+        // PSReadLine can invoke prompt again while the same reader is editing.
+        // There is no subsequent BeginReadLine to release a command-boundary guard.
+        if (readerOwner == runspaceId) { return; }
         if (installation?.Properties["ReadLine"]?.Value is not null) {
             StatusLineUpdater.SetForegroundOutput(runspaceId, true);
         }
@@ -87,6 +91,9 @@ public static class StatusLineActivity {
 
     /// <summary>Allows background frames while the reader waits for input.</summary>
     public static void BeginReadLine(Guid runspaceId) {
+        readerOwner = runspaceId;
+        ForegroundRefresh.SetReading(runspaceId, true);
+        EditorContext.Clear(runspaceId);
         StatusLineUpdater.SetExecuting(runspaceId, false);
         StatusLineUpdater.SetForegroundOutput(runspaceId, false);
         // PSReadLine has not captured its prompt anchor yet. Commit queued frames on idle.
@@ -96,18 +103,41 @@ public static class StatusLineActivity {
     public static void FlushHost(Guid runspaceId) => StatusLineUpdater.FlushHost(runspaceId);
 
     /// <summary>Waits for any frame in progress before a foreground redraw begins.</summary>
-    public static void EndReadLine(Guid runspaceId) => StatusLineUpdater.SetForegroundOutput(runspaceId, true);
+    public static void EndReadLine(Guid runspaceId) {
+        if (readerOwner == runspaceId) { readerOwner = Guid.Empty; }
+        ForegroundRefresh.SetReading(runspaceId, false);
+        StatusLineUpdater.SetForegroundOutput(runspaceId, true);
+    }
 
-    public static void CommandAccepted(Guid runspaceId, string? line) =>
-        StatusLineUpdater.SetExecuting(runspaceId, !string.IsNullOrWhiteSpace(line));
+    public static void CommandAccepted(Guid runspaceId, string? line) {
+        EditorContext.Clear(runspaceId);
+        StatusLineUpdater.CommandAccepted(runspaceId, line);
+    }
+
+    /// <summary>Whether the active surfaces need editor context or foreground job updates.</summary>
+    public static bool NeedsObservation(Guid runspaceId) => readerOwner == runspaceId &&
+        (PromptSession.NeedsEditorContext(runspaceId) || StatusLineUpdater.NeedsObservation(runspaceId));
+
+    /// <summary>Publishes Vi mode and job counts from the foreground editor without changing keybindings.</summary>
+    public static void ObserveEditorMode(Guid runspaceId, string? mode) {
+        if (EditorContext.Update(runspaceId, mode)) {
+            StatusLineUpdater.EditorModeChanged(runspaceId);
+        }
+        if (StatusLineUpdater.RequiredFacts(runspaceId).HasFlag(SessionFacts.Jobs)) {
+            StatusLineUpdater.UpdateJobs(runspaceId, JobCounter.Count(runspaceId, JobCounter.IdleAge));
+        }
+    }
 
     public static void PromptReady(Guid runspaceId, SessionState? sessionState = null) {
+        if (readerOwner == runspaceId) { return; }
         // The integrated prompt already published resolved exit status and history duration.
         // A generic session capture here would replace those with raw LASTEXITCODE/null.
         if (sessionState is not null && !PromptSession.IsEnabled(runspaceId)) {
-            StatusLineUpdater.UpdateSnapshot(runspaceId, StatusLineState.Capture(sessionState, StatusLineUpdater.RequiredFacts(runspaceId)));
+            StatusLineState state = StatusLineState.Capture(sessionState, StatusLineUpdater.RequiredFacts(runspaceId));
+            StatusLineUpdater.UpdateSnapshot(runspaceId, state);
         }
 
+        EditorContext.Clear(runspaceId);
         StatusLineUpdater.SetExecuting(runspaceId, false);
     }
 

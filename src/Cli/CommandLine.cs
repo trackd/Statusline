@@ -9,12 +9,12 @@ internal static class CommandLine {
         var root = new RootCommand("StatusLine prompt and asynchronous status bar. Initialize with statusline init; render the bar with statusline statusline.");
         root.Directives.Add(new SuggestDirective());
         bool statusBar = args.FirstOrDefault() == "statusline";
-        foreach (string name in new[] { "prompt", "statusline", "transient", "command-start", "init", "start", "serve", "worker", "worker-shell", "channel", "info", "stop" }) {
+        foreach (string name in new[] { "prompt", "statusline", "transient", "command-start", "init", "start", "serve", "worker", "worker-shell", "channel", "watch-editor", "info", "stop" }) {
             // System.CommandLine rejects a child named identically to the executable.
             // Parse the existing 'statusline statusline' command as a standalone root.
             if (statusBar ? name != "statusline" : name == "statusline") { continue; }
 
-            Command command = statusBar ? root : new Command(name, Description(name)) { Hidden = name is "worker" or "worker-shell" or "serve" or "channel" };
+            Command command = statusBar ? root : new Command(name, Description(name)) { Hidden = name is "worker" or "worker-shell" or "serve" or "channel" or "watch-editor" };
             var options = new List<Option<string>>();
             string[] names = name switch {
                 "init" => ["--config", "--status-file", "--profile"],
