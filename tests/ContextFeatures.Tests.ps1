@@ -27,6 +27,31 @@ Describe 'Context and responsive blocks' -Tag Contract {
         (Show-StatusLine $configuration -Width 19) -replace '\x1b\[[0-9;]*m' | Should -BeNullOrEmpty
     }
 
+    It 'names script block pool runspaces' {
+        $definition = New-StatusLineBlock -Name poolName -ScriptBlock { [runspace]::DefaultRunspace.Name }
+        try {
+            (New-TestBlock -Kind $definition).Text | Should -BeExactly 'StatusLine.ScriptBlocks'
+            @(Get-Runspace -Name 'StatusLine.ScriptBlocks').Count | Should -BeGreaterThan 0
+        }
+        finally { $definition.Dispose() }
+    }
+
+    It 'reuses a recent job count on idle ticks and recounts when asked for a fresh one' {
+        $counter = [StatusLine.StatusBar].Assembly.GetType('StatusLine.JobCounter')
+        $count = $counter.GetMethod('Count', [Reflection.BindingFlags]'Static,NonPublic')
+        $owner = [runspace]::DefaultRunspace.InstanceId
+        $minute = [timespan]::FromMinutes(1)
+        $before = $count.Invoke($null, @($owner, [timespan]::Zero))
+        $job = Start-ThreadJob { Start-Sleep -Seconds 30 }
+        try {
+            $deadline = [datetime]::UtcNow.AddSeconds(5)
+            while ($job.State -eq 'NotStarted' -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+            $count.Invoke($null, @($owner, $minute)) | Should -Be $before
+            $count.Invoke($null, @($owner, [timespan]::Zero)) | Should -Be ($before + 1)
+        }
+        finally { Stop-Job $job; Remove-Job $job }
+    }
+
     It 'counts active jobs from the owning foreground runspace' {
         $job = Start-Job { Start-Sleep -Seconds 30 }
         try {
@@ -44,7 +69,7 @@ Describe 'Context and responsive blocks' -Tag Contract {
             [StatusLine.StatusLineActivity]::BeginReadLine($runspace.InstanceId)
             [StatusLine.PromptSession]::SetReading($runspace, $true)
             foreach ($mode in 'NORMAL', 'INSERT') {
-                [StatusLine.StatusLineActivity]::ObserveEditorMode($runspace.InstanceId, $mode, $ExecutionContext.SessionState)
+                [StatusLine.StatusLineActivity]::ObserveEditorMode($runspace.InstanceId, $mode)
                 Wait-RefreshCondition {
                     if ([StatusLine.PromptSession]::BeginResize($runspace)) {
                         try { (& prompt).Contains($mode) }
@@ -78,23 +103,14 @@ Describe 'Context and responsive blocks' -Tag Contract {
         $oldReady = $ready.GetValue($editor)
         $oldAccepted = $accepted.GetValue($editor)
         $oldSelection = $selection.GetValue($editor)
-        $script = [StatusLine.PromptSession].GetField('InstallScript', $staticFlags).GetRawConstantValue()
-        $ast = [Management.Automation.Language.Parser]::ParseInput($script, [ref]$null, [ref]$null)
-        $assignment = $ast.Find({
-            param($node)
-            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
-                $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
-                $node.Left.VariablePath.UserPath -eq 'resizeAction'
-        }, $true)
-        $actionAst = $assignment.Right.Find({ param($node) $node -is [Management.Automation.Language.ScriptBlockExpressionAst] }, $true)
-        $action = $actionAst.ScriptBlock.GetScriptBlock()
         $runspace = [runspace]::DefaultRunspace
+        $action = { [StatusLine.ForegroundRefresh]::Tick($runspace.InstanceId) }
         try {
             Enable-Prompt -Left ViMode -ShellIntegration None
             $null = & prompt
             [StatusLine.StatusLineActivity]::BeginReadLine($runspace.InstanceId)
             [StatusLine.PromptSession]::SetReading($runspace, $true)
-            [StatusLine.StatusLineActivity]::ObserveEditorMode($runspace.InstanceId, 'NORMAL', $ExecutionContext.SessionState)
+            [StatusLine.StatusLineActivity]::ObserveEditorMode($runspace.InstanceId, 'NORMAL')
             # AcceptLine clears predictions before the enclosing ReadLine call returns.
             $ready.SetValue($editor, $true)
             $accepted.SetValue($editor, $AcceptedInput)

@@ -56,7 +56,7 @@ public sealed class StatusLineBlockDefinition : IDisposable {
         get { lock (gate) { return [.. detectFiles]; } }
         set {
             ArgumentNullException.ThrowIfNull(value);
-            if (value.Any(name => string.IsNullOrEmpty(name) || Path.GetFileName(name) != name || name is "." or "..")) {
+            if (!value.All(BlockVisibility.IsValidFileName)) {
                 throw new ArgumentException("DetectFiles accepts file names in the current directory.");
             }
             lock (gate) { detectFiles = [.. value]; }
@@ -64,15 +64,11 @@ public sealed class StatusLineBlockDefinition : IDisposable {
     }
 
     internal bool IsVisible(BlockContext context, int width) {
+        BlockVisibility visibility;
         lock (gate) {
-            return width >= MinimumWidth && (MaximumWidth == 0 || width <= MaximumWidth) &&
-                (MinimumDurationMilliseconds == 0 || context.State.LastDuration?.TotalMilliseconds >= MinimumDurationMilliseconds) &&
-                (!SshOnly || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SSH_CONNECTION")) ||
-                    !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SSH_CLIENT")) ||
-                    !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SSH_TTY"))) &&
-                (detectFiles.Length == 0 || context.State.FileSystemPath is { } path &&
-                    detectFiles.Any(name => File.Exists(Path.Combine(path, name))));
+            visibility = new(MinimumWidth, MaximumWidth, MinimumDurationMilliseconds, SshOnly, detectFiles);
         }
+        return visibility.IsVisible(context.State, width);
     }
     public string? Padding { get; set => SetAppearance(ref field, value); }
     internal StatusLineAlignment EffectiveAlignment => Alignment ??

@@ -38,6 +38,8 @@ internal sealed partial class SessionWorker : IDisposable {
     private StreamWriter? shellWriter;
     private readonly SemaphoreSlim shellWriteGate = new(1, 1);
     private bool watchEditor;
+    private long editorActivity;
+    private int editorPulse;
     private EditorMailbox? editorMailbox;
     private bool editorWorkPending;
 
@@ -226,6 +228,18 @@ internal sealed partial class SessionWorker : IDisposable {
         finally { shellWriteGate.Release(); }
     }
 
+    private void WatchEditor() {
+        watchEditor = true;
+        editorActivity = Stopwatch.GetTimestamp();
+    }
+
+    // Sample every tick (250 ms) while input changes, every 500 ms after 2 s without edits
+    // and once a second after 10 s, so an idle Fish prompt is rarely interrupted.
+    private bool EditorPulseDue() {
+        TimeSpan quiet = Stopwatch.GetElapsedTime(editorActivity);
+        return quiet < TimeSpan.FromSeconds(2) || ++editorPulse % (quiet < TimeSpan.FromSeconds(10) ? 2 : 4) == 0;
+    }
+
     private static StatusLineState EditorState(SessionRequest request) {
         string line = request.CommandLine ?? string.Empty;
         int cursor = 0, characters = 0;
@@ -278,8 +292,8 @@ internal sealed partial class SessionWorker : IDisposable {
             if (OperatingSystem.IsWindows() || request.Shell != "fish") {
                 throw new ArgumentException("Editor notifications require a Unix Fish session.");
             }
-            watchEditor = true;
             editorMailbox ??= new EditorMailbox();
+            WatchEditor();
             response.Output = editorMailbox.InputPath + "\n" + editorMailbox.OutputPath + "\n";
             return response;
         }
@@ -301,6 +315,8 @@ internal sealed partial class SessionWorker : IDisposable {
             return response;
         }
         if (request.Command is "prompt" or "command-start" or "transient") { editorSnapshot = null; }
+        // Fish requests the mailbox once; later prompts resume watching without another process.
+        if (request.Command == "prompt" && request.Shell == "fish" && editorMailbox is not null) { WatchEditor(); }
         var profile = ShellIntegrationProfile.ResolveForShell(options.ShellIntegration, request.ExternalIntegration);
         if (request.Command == "command-start") {
             watchEditor = false;
@@ -375,10 +391,11 @@ internal sealed partial class SessionWorker : IDisposable {
                 lock (gate) {
                     // Fish invokes its own foreground commandline/repaint API. The worker
                     // never reads terminal input or writes into the editor's display area.
-                    if (watchEditor && !executing && Kill(parentPid, OperatingSystem.IsMacOS() ? 30 : 10) != 0) {
+                    if (watchEditor && !executing && EditorPulseDue() && Kill(parentPid, OperatingSystem.IsMacOS() ? 30 : 10) != 0) {
                         watchEditor = false;
                     }
                     if (watchEditor && !executing && snapshot is { } editorBase && editorMailbox?.Read(editorBase) is { } editorRequest) {
+                        editorActivity = Stopwatch.GetTimestamp();
                         // A rejected snapshot (for example a deleted working directory) must not end the session.
                         try { editorMailbox.Write(Handle(editorRequest)); }
                         catch (Exception exception) when (exception is ArgumentException or IOException) { }
@@ -399,13 +416,14 @@ internal sealed partial class SessionWorker : IDisposable {
                     if (snapshot is not { } current) {
                         continue;
                     }
-                    StatusLineState statusState = (editorSnapshot is { } stateEdit ? EditorState(stateEdit) : new()) with {
+                    StatusLineState? editState = editorSnapshot is { } stateEdit ? EditorState(stateEdit) : null;
+                    StatusLineState statusState = (editState ?? new()) with {
                         RunningCommand = runningCommand, CommandStartedAt = commandStarted, RunningJobCount = jobCount,
                     };
                     // Warm slow providers without allocating and discarding a prompt frame.
                     prompt.Refresh(current.Path, current.Status, current.Duration);
                     if (editorSnapshot is { } edit) {
-                        string rendered = prompt.Render(edit.Path, edit.Width, edit.Status, edit.Duration, false, wait: false, editor: EditorState(edit));
+                        string rendered = prompt.Render(edit.Path, edit.Width, edit.Status, edit.Duration, false, wait: false, editor: editState);
                         editorWorkPending = prompt.HasPendingOutput;
                         if (rendered != previousEditorFrame || edit.InputRevision != previousEditorRevision) {
                             previousEditorFrame = rendered;

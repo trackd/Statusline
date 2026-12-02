@@ -9,6 +9,8 @@ internal static class ScriptBlockRuntime {
     private static readonly Dictionary<Guid, List<WeakReference<StatusLineBlockDefinition>>> Owners = [];
     private static readonly Dictionary<Guid, WeakReference<Runspace>> Runspaces = [];
     private static RunspacePool? pool;
+    internal const string RunspaceName = "StatusLine.ScriptBlocks";
+    internal const string RunspaceNameVariable = "StatusLineRunspaceName";
 
     internal static void TrackOwner(Runspace runspace) {
         lock (OwnerGate) {
@@ -65,6 +67,8 @@ internal static class ScriptBlockRuntime {
             lock (Gate) {
                 if (pool is null) {
                     var state = InitialSessionState.CreateDefault2();
+                    // OnImport names each pool runspace from this entry.
+                    state.Variables.Add(new SessionStateVariableEntry(RunspaceNameVariable, RunspaceName, string.Empty));
                     state.ImportPSModule(Path.Combine(Path.GetDirectoryName(typeof(ScriptBlockRuntime).Assembly.Location)!, "StatusLine.psd1"));
                     pool = RunspaceFactory.CreateRunspacePool(state);
                     pool.SetMaxRunspaces(Math.Clamp(Environment.ProcessorCount / 2, 2, 4));

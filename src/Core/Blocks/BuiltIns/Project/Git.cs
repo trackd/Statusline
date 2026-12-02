@@ -4,10 +4,11 @@ using System.Globalization;
 namespace StatusLine.Blocks.BuiltIns.Project;
 
 /// <summary>Working tree status parsed from <c>git status --porcelain=v2 --branch</c>.</summary>
-internal sealed record GitStatus(int Ahead, int Behind, int Staged, int Modified, int Untracked, int Conflicts) {
+/// <remarks>Working includes untracked files as additions; compact counts derive from the detailed changes.</remarks>
+internal sealed record GitStatus(int Ahead, int Behind, GitChanges Index, GitChanges Working, int Untracked, int Conflicts) {
+    public int Staged => Index.Total;
+    public int Modified => Working.Total - Untracked;
     public bool IsDirty => Staged + Modified + Untracked + Conflicts > 0;
-    public GitChanges Working { get; init; }
-    public GitChanges Index { get; init; }
     public int Stash { get; init; }
     public string? Operation { get; init; }
 }
@@ -20,7 +21,8 @@ internal readonly record struct GitChanges(int Added, int Modified, int Deleted,
         'R' or 'C' => this with { Renamed = Renamed + 1 },
         _ => this
     };
-    internal bool Changed => Added + Modified + Deleted + Renamed > 0;
+    internal int Total => Added + Modified + Deleted + Renamed;
+    internal bool Changed => Total > 0;
 }
 /// <summary>Repository located by walking up from a directory.</summary>
 internal sealed record GitRepository(string WorkTree, string GitDirectory) {
@@ -157,8 +159,7 @@ internal static class GitStatusProvider {
     }
 
     internal static GitStatus Parse(string output) {
-        int ahead = 0, behind = 0, staged = 0, modified = 0, untracked = 0, conflicts = 0;
-        int stash = 0;
+        int ahead = 0, behind = 0, untracked = 0, conflicts = 0, stash = 0;
         GitChanges working = default, index = default;
         foreach (ReadOnlySpan<char> line in output.AsSpan().EnumerateLines()) {
             if (line.StartsWith("# branch.ab ")) {
@@ -175,13 +176,6 @@ internal static class GitStatusProvider {
             else if (line.Length > 3 && (line[0] == '1' || line[0] == '2') && line[1] == ' ') {
                 index = index.Add(line[2]);
                 working = working.Add(line[3]);
-                if (line[2] != '.') {
-                    staged++;
-                }
-
-                if (line[3] != '.') {
-                    modified++;
-                }
             }
             else if (line.StartsWith("u ")) {
                 conflicts++;
@@ -192,8 +186,6 @@ internal static class GitStatusProvider {
             }
         }
 
-        return new GitStatus(ahead, behind, staged, modified, untracked, conflicts) {
-            Working = working, Index = index, Stash = stash
-        };
+        return new GitStatus(ahead, behind, index, working, untracked, conflicts) { Stash = stash };
     }
 }

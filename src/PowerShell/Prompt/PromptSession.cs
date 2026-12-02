@@ -28,6 +28,7 @@ public sealed class PromptSession {
     private int drawnWidth;
     private bool resizing;
     private bool reading;
+    private bool idleRefresh;
     private string? viMode;
     private volatile StatusLineState snapshot = new();
 
@@ -48,6 +49,10 @@ public sealed class PromptSession {
         Sessions[runspace.InstanceId] = session;
         try {
             session.installation = ScriptBlock.Create(InstallScript).Invoke(configuration.Transient)[0];
+            session.idleRefresh = session.installation.Properties["IdleRefresh"]?.Value is true;
+            if (session.idleRefresh) {
+                ForegroundRefresh.Attach(runspace.InstanceId, runspace.Events, ForegroundRefresh.Consumer.Prompt);
+            }
         }
         catch {
             Sessions.TryRemove(runspace.InstanceId, out _);
@@ -63,10 +68,7 @@ public sealed class PromptSession {
 
     // The owner has closed: release captured SessionState/closures without executing its shell.
     internal static void ReleaseOwner(Guid owner) {
-        if (Sessions.TryRemove(owner, out PromptSession? session) &&
-            session.installation?.Properties["ResizeTimer"]?.Value is System.Timers.Timer timer) {
-            timer.Dispose();
-        }
+        Sessions.TryRemove(owner, out _);
         EditorContext.Clear(owner);
     }
 
@@ -110,10 +112,28 @@ public sealed class PromptSession {
     public static void SetReading(Runspace runspace, bool value) {
         if (Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session)) {
             session.reading = value;
-            if (session.installation?.Properties["ResizeTimer"]?.Value is System.Timers.Timer timer) {
-                if (value) { timer.Start(); }
-                else { timer.Stop(); }
+            ForegroundRefresh.SetReading(runspace.InstanceId, value);
+        }
+    }
+
+    /// <summary>Redraws the editing prompt after a width or Vi mode change; called from the foreground refresh tick.</summary>
+    internal static void RefreshIdle(Runspace runspace, PSReadLineRepaint editor) {
+        if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) || !session.idleRefresh || !BeginResize(runspace)) {
+            return;
+        }
+        try {
+            if (GetEditorPromptRow(session, editor, Console.WindowTop, Console.BufferHeight) is int row) {
+                Console.SetCursorPosition(0, row);
+                Console.Write("\e[0J");
+                editor.InvokePrompt(row);
+                editor.Repaint();
             }
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException) {
+            // A cosmetic redraw must never break input; PSReadLine repaints on the next key.
+        }
+        finally {
+            EndResize(runspace);
         }
     }
 
@@ -171,6 +191,7 @@ public sealed class PromptSession {
                 WriteOptionalTerminal(close);
             }
 
+            ForegroundRefresh.Detach(runspace.InstanceId, ForegroundRefresh.Consumer.Prompt);
             StatusLineActivity.DetachPromptHooks(session.installation);
             ScriptBlock.Create(UninstallScript).Invoke(session.installation);
             Sessions.TryRemove(runspace.InstanceId, out _);
@@ -320,11 +341,13 @@ public sealed class PromptSession {
     /// <summary>Whether an idle refresh may repaint the editor's current input.</summary>
     public static bool CanRefreshPrompt(Type editorType) => PSReadLineRepaint.Get(editorType)?.IsEditing() == true;
 
-
     /// <summary>Uses the editor's input row, reconciling resize coordinates before idle redraws.</summary>
-    public static int? GetEditorPromptRow(Runspace runspace, Type editorType, int firstVisibleRow, int endRow) {
-        if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) ||
-            PSReadLineRepaint.Get(editorType)?.GetInitialRow(synchronize: session.reading) is not int inputRow) {
+    public static int? GetEditorPromptRow(Runspace runspace, Type editorType, int firstVisibleRow, int endRow) =>
+        Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) && PSReadLineRepaint.Get(editorType) is { } editor
+            ? GetEditorPromptRow(session, editor, firstVisibleRow, endRow) : null;
+
+    private static int? GetEditorPromptRow(PromptSession session, PSReadLineRepaint editor, int firstVisibleRow, int endRow) {
+        if (editor.GetInitialRow(synchronize: session.reading) is not int inputRow) {
             return null;
         }
 
@@ -418,43 +441,10 @@ public sealed class PromptSession {
         }
         Set-Item function:global:prompt $prompt
         $readLine = $null
-        $resizeSubscription = $null
-        $resizeTimer = $null
+        # Idle resize redraws run from the shared foreground refresh tick (ForegroundRefresh).
+        $idleRefresh = [bool]($oldReadLine -and $finishRepaint -and -not $options.ScreenReaderModeEnabled -and
+            -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)
         if ($oldReadLine) {
-            if ($finishRepaint -and -not $options.ScreenReaderModeEnabled -and
-                -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
-                $resizeAction = {
-                    if (-not [StatusLine.PromptSession]::CanRefreshPrompt([Microsoft.PowerShell.PSConsoleReadLine])) {
-                        return
-                    }
-                    $runspace = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace
-                    if ([StatusLine.StatusLineActivity]::NeedsObservation($runspace.InstanceId)) {
-                        $editorMode = $null
-                        if ((Get-PSReadLineOption).EditMode -eq 'Vi') {
-                            $editorMode = if ([Microsoft.PowerShell.PSConsoleReadLine]::InViCommandMode()) { 'NORMAL' } else { 'INSERT' }
-                        }
-                        [StatusLine.StatusLineActivity]::ObserveEditorMode($runspace.InstanceId, $editorMode, $ExecutionContext.SessionState)
-                    }
-                    if ([StatusLine.PromptSession]::BeginResize($runspace)) {
-                        try {
-                            $row = [StatusLine.PromptSession]::GetEditorPromptRow(
-                                $runspace, [Microsoft.PowerShell.PSConsoleReadLine], [Console]::WindowTop, [Console]::BufferHeight)
-                            if ($null -ne $row) {
-                                [Console]::SetCursorPosition(0, [int]$row)
-                                [Console]::Write("`e[0J")
-                                [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, [int]$row)
-                                $repaint = [StatusLine.PromptSession]::GetDeferredRepaint([Microsoft.PowerShell.PSConsoleReadLine])
-                                if ($repaint) { $null = $repaint.Invoke() }
-                            }
-                        }
-                        catch { }
-                        finally { [StatusLine.PromptSession]::EndResize($runspace) }
-                    }
-                }
-                $resizeTimer = [System.Timers.Timer]::new(300)
-                $resizeSubscription = $ExecutionContext.Events.SubscribeEvent(
-                    $resizeTimer, 'Elapsed', 'StatusLine.PromptRefresh', $null, $resizeAction, $true, $false)
-            }
             $readLine = {
                 $runspace = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace
                 $transient = [StatusLine.PromptSession]::IsTransientEnabled($runspace)
@@ -519,18 +509,11 @@ public sealed class PromptSession {
             }.GetNewClosure()
             Set-Item function:global:PSConsoleHostReadLine $readLine
         }
-        [pscustomobject]@{ OldPrompt = $oldPrompt; Prompt = $prompt; OldReadLine = $oldReadLine; ReadLine = $readLine; Options = $options; OldPromptText = $oldPromptText; EmptyPromptText = $emptyPromptText; ResizeSubscription = $resizeSubscription; ResizeTimer = $resizeTimer; Events = $ExecutionContext.Events }
+        [pscustomobject]@{ OldPrompt = $oldPrompt; Prompt = $prompt; OldReadLine = $oldReadLine; ReadLine = $readLine; Options = $options; OldPromptText = $oldPromptText; EmptyPromptText = $emptyPromptText; IdleRefresh = $idleRefresh }
         """;
 
     private const string UninstallScript = """
         param($installation)
-        if ($installation.ResizeTimer) {
-            $installation.ResizeTimer.Stop()
-            $installation.ResizeTimer.Dispose()
-        }
-        if ($installation.ResizeSubscription) {
-            $installation.Events.UnsubscribeEvent($installation.ResizeSubscription)
-        }
         $ownsPrompt = $function:global:prompt -eq $installation.Prompt
         if ($ownsPrompt -and $installation.Options -and
             [object]::ReferenceEquals($installation.Options.PromptText, $installation.EmptyPromptText)) {

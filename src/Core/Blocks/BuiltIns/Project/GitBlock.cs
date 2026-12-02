@@ -6,9 +6,13 @@ using static StatusLine.Blocks.Execution.BlockFormatting;
 
 namespace StatusLine.Blocks.BuiltIns.Project;
 
-internal class GitBlock(bool detailed = false) : IRefreshingBlock {
+/// <remarks>
+/// GitDetailed shares this collector: BuiltInRefresh evaluates it as Git with
+/// <see cref="BlockContext.DetailedGit"/>, so both kinds reuse one status cache.
+/// </remarks>
+internal class GitBlock(StatusLineBlockKind kind = StatusLineBlockKind.Git) : IRefreshingBlock {
     private static readonly RefreshCache<(GitRepository Repository, string Environment), string?> OriginCache = new(128);
-    public BlockMetadata Metadata { get; } = new(detailed ? StatusLineBlockKind.GitDetailed : StatusLineBlockKind.Git, StatusLineAlignment.Left, ("\U000F062C", "⎇", "git"), Facts: SessionFacts.Location);
+    public BlockMetadata Metadata { get; } = new(kind, StatusLineAlignment.Left, ("\U000F062C", "⎇", "git"), Facts: SessionFacts.Location);
 
     public TimeSpan Interval => TimeSpan.FromSeconds(2);
     public CollectionScope Scope(BlockContext context) => new(context.State.FileSystemPath ?? string.Empty, ProviderEnvironment.Fingerprint);
@@ -22,7 +26,7 @@ internal class GitBlock(bool detailed = false) : IRefreshingBlock {
         GitStatus? status = await GitStatusProvider.ReadStatusAsync(repository, token).ConfigureAwait(false);
         return new CollectedBlock(set => Format(branch, status, set),
             (presentation, content) => WithOriginIcon(repository, presentation,
-                (detailed || presentation.DetailedGit) && status is not null ? FormatDetailed(branch, status, presentation.IconSet) : content));
+                presentation.DetailedGit && status is not null ? FormatDetailed(branch, status, presentation.IconSet) : content));
     }
 
     internal BlockContent FormatDetailed(string branch, GitStatus status, IconSet set) {

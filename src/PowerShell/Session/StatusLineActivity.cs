@@ -9,30 +9,17 @@ public static class StatusLineActivity {
     private static PSEventManager? eventManager;
     private static PSEventSubscriber? idleSubscription;
     private static PSEventSubscriber? exitSubscription;
-    private static PSEventSubscriber? renderSubscription;
     private static Guid readerOwner;
-    private static System.Timers.Timer? refreshTimer;
+    private static Guid installedOwner;
     internal static bool HasReadLineHook => installation?.Properties["ReadLine"]?.Value is not null;
 
     internal static void Install(Guid owner, PSEventManager events) {
         installation = ScriptBlock.Create(InstallScript).Invoke(owner)[0];
         eventManager = events;
+        installedOwner = owner;
         idleSubscription = events.SubscribeEvent(null, null, "PowerShell.OnIdle", null,
             (sender, arguments) => StatusLineUpdater.OnIdle(owner), true, false);
-        // Script actions run on the subscribing runspace. Delegate handlers can run on worker threads.
-        refreshTimer = new System.Timers.Timer(300);
-        renderSubscription = events.SubscribeEvent(refreshTimer, "Elapsed", "StatusLine.Refresh", null,
-                ScriptBlock.Create($$"""
-                    if ([StatusLine.StatusLineActivity]::NeedsObservation([guid]'{{owner}}') -and (Get-Module PSReadLine) -and
-                        [StatusLine.PromptSession]::CanRefreshPrompt([Microsoft.PowerShell.PSConsoleReadLine])) {
-                        $editorMode = $null
-                        if ((Get-PSReadLineOption).EditMode -eq 'Vi') {
-                            $editorMode = if ([Microsoft.PowerShell.PSConsoleReadLine]::InViCommandMode()) { 'NORMAL' } else { 'INSERT' }
-                        }
-                        [StatusLine.StatusLineActivity]::ObserveEditorMode([guid]'{{owner}}', $editorMode, $ExecutionContext.SessionState)
-                    }
-                    [StatusLine.StatusLineActivity]::FlushHost([guid]'{{owner}}')
-                    """), true, false);
+        ForegroundRefresh.Attach(owner, events, ForegroundRefresh.Consumer.StatusLine);
 
         exitSubscription = events.SubscribeEvent(null, null, "PowerShell.Exiting", null,
             (sender, arguments) => StatusLineUpdater.OnExit(owner), true, false);
@@ -40,18 +27,17 @@ public static class StatusLineActivity {
 
     internal static void Uninstall(bool restoreFunctions = true) {
         readerOwner = Guid.Empty;
-        refreshTimer?.Stop();
-        refreshTimer?.Dispose();
-        refreshTimer = null;
+        if (restoreFunctions) {
+            ForegroundRefresh.Detach(installedOwner, ForegroundRefresh.Consumer.StatusLine);
+        }
+        else {
+            ForegroundRefresh.Release(installedOwner);
+        }
+        installedOwner = Guid.Empty;
         if (idleSubscription is not null) {
             eventManager?.UnsubscribeEvent(idleSubscription);
         }
 
-        if (renderSubscription is not null) {
-            eventManager?.UnsubscribeEvent(renderSubscription);
-        }
-
-        renderSubscription = null;
         if (exitSubscription is not null) {
             eventManager?.UnsubscribeEvent(exitSubscription);
         }
@@ -106,7 +92,7 @@ public static class StatusLineActivity {
     /// <summary>Allows background frames while the reader waits for input.</summary>
     public static void BeginReadLine(Guid runspaceId) {
         readerOwner = runspaceId;
-        refreshTimer?.Start();
+        ForegroundRefresh.SetReading(runspaceId, true);
         EditorContext.Clear(runspaceId);
         StatusLineUpdater.SetExecuting(runspaceId, false);
         StatusLineUpdater.SetForegroundOutput(runspaceId, false);
@@ -119,7 +105,7 @@ public static class StatusLineActivity {
     /// <summary>Waits for any frame in progress before a foreground redraw begins.</summary>
     public static void EndReadLine(Guid runspaceId) {
         if (readerOwner == runspaceId) { readerOwner = Guid.Empty; }
-        refreshTimer?.Stop();
+        ForegroundRefresh.SetReading(runspaceId, false);
         StatusLineUpdater.SetForegroundOutput(runspaceId, true);
     }
 
@@ -133,12 +119,12 @@ public static class StatusLineActivity {
         (PromptSession.NeedsEditorContext(runspaceId) || StatusLineUpdater.NeedsObservation(runspaceId));
 
     /// <summary>Publishes Vi mode and job counts from the foreground editor without changing keybindings.</summary>
-    public static void ObserveEditorMode(Guid runspaceId, string? mode, SessionState sessionState) {
+    public static void ObserveEditorMode(Guid runspaceId, string? mode) {
         if (EditorContext.Update(runspaceId, mode)) {
             StatusLineUpdater.EditorModeChanged(runspaceId);
         }
         if (StatusLineUpdater.RequiredFacts(runspaceId).HasFlag(SessionFacts.Jobs)) {
-            StatusLineUpdater.UpdateJobs(runspaceId, StatusLineState.Capture(sessionState, SessionFacts.Jobs).RunningJobCount);
+            StatusLineUpdater.UpdateJobs(runspaceId, JobCounter.Count(runspaceId, JobCounter.IdleAge));
         }
     }
 

@@ -6,8 +6,9 @@ using StatusLine.Refreshing;
 namespace StatusLine.Cli;
 
 internal sealed class CliBlock : IDisposable {
-    private static readonly string[] SshVariables = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
     private readonly BlockSettings settings;
+    private readonly BlockVisibility visibility;
+    private HintScope? hintScope;
     private readonly StatusLineAlignment alignment;
     private readonly RefreshValue<string>? output;
     internal IBuiltInBlock? Implementation { get; }
@@ -23,6 +24,7 @@ internal sealed class CliBlock : IDisposable {
         Validate(settings);
         this.settings = settings;
         this.alignment = alignment;
+        visibility = new(settings.MinimumWidth, settings.MaximumWidth, settings.MinimumDurationMilliseconds, settings.SshOnly, [.. settings.DetectFiles]);
         if (settings.Kind is { } kind) { Implementation = BlockCatalog.Get(PromptOutput.Kind(kind)); }
         else { output = new(); }
     }
@@ -32,7 +34,7 @@ internal sealed class CliBlock : IDisposable {
         if (settings.Kind is { } kind) { _ = PromptOutput.Kind(kind); }
         if (settings.Executable is { Length: 0 } || settings.Arguments is null || settings.Commands is null || settings.DetectFiles is null ||
             settings.Commands.Any(string.IsNullOrWhiteSpace) || settings.Arguments.Any(argument => argument is null) ||
-            settings.DetectFiles.Any(name => string.IsNullOrWhiteSpace(name) || Path.GetFileName(name) != name || name is "." or "..")) {
+            !settings.DetectFiles.All(BlockVisibility.IsValidFileName)) {
             throw new ArgumentException("Invalid executable, arguments, commands or project file names.");
         }
         if (settings.MinimumWidth < 0 || settings.MaximumWidth < 0 || settings.MinimumDurationMilliseconds < 0 ||
@@ -61,11 +63,8 @@ internal sealed class CliBlock : IDisposable {
 
     internal StatusLineBlock? Evaluate(BlockContext context, string padding, bool wait) {
         int width = context.Width ?? 120;
-        if (width < settings.MinimumWidth || settings.MaximumWidth > 0 && width > settings.MaximumWidth ||
-            settings.MinimumDurationMilliseconds > 0 && !(context.State.LastDuration?.TotalMilliseconds >= settings.MinimumDurationMilliseconds) ||
-            settings.Commands.Length > 0 && !settings.Commands.Contains(context.State.InputCommand, StringComparer.OrdinalIgnoreCase) ||
-            settings.SshOnly && !SshVariables.Any(name => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name))) ||
-            settings.DetectFiles.Length > 0 && !(context.State.FileSystemPath is { } path && settings.DetectFiles.Any(name => File.Exists(Path.Combine(path, name))))) {
+        if (!visibility.IsVisible(context.State, width) ||
+            settings.Commands.Length > 0 && !settings.Commands.Contains(context.State.InputCommand, StringComparer.OrdinalIgnoreCase)) {
             return null;
         }
         string? error;
@@ -78,7 +77,7 @@ internal sealed class CliBlock : IDisposable {
             var sample = output!.Read(context.State, ReadAsync, TimeSpan.FromMilliseconds(settings.IntervalMilliseconds),
                 TimeSpan.FromMilliseconds(settings.TimeoutMilliseconds ?? context.BlockTimeoutMilliseconds), wait ? context.SlowProviderWait : TimeSpan.Zero,
                 // Hints discard replies for older input; other providers keep their interval and reset per directory.
-                scope: settings.Commands.Length > 0 ? context.State : context.State.FileSystemPath);
+                scope: settings.Commands.Length > 0 ? HintScopeFor(context.State) : context.State.FileSystemPath);
             error = sample.Error;
             content = sample.HasValue ? new BlockContent("", sample.Value!, alignment, Color.Gray) : null;
         }
@@ -100,6 +99,16 @@ internal sealed class CliBlock : IDisposable {
         unicode = TextMeasurement.UseUnicode;
         return block = error is null ? next : next.AsStale(error);
     }
+
+    // Reuses one scope instance while the input is unchanged, so RefreshValue compares by reference.
+    private HintScope HintScopeFor(StatusLineState state) {
+        if (hintScope is { } current && current.Line == state.InputLine && current.Cursor == state.InputCursor && current.Path == state.FileSystemPath) {
+            return current;
+        }
+        return hintScope = new(state.InputLine, state.InputCursor, state.FileSystemPath);
+    }
+
+    private sealed record HintScope(string? Line, int? Cursor, string? Path);
 
     private async Task<string> ReadAsync(StatusLineState state, CancellationToken token) {
         var start = new ProcessStartInfo(settings.Executable!) { WorkingDirectory = state.FileSystemPath ?? Environment.CurrentDirectory };

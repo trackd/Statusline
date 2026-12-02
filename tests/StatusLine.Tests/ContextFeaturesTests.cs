@@ -44,6 +44,9 @@ public sealed class ContextFeaturesTests {
             var context = new BlockContext { State = new() { FileSystemPath = directory } };
             Assert.False(definition.IsVisible(context, 100));
             File.WriteAllText(Path.Combine(directory, "project.json"), "{}");
+            // A snapshot keeps its answer for idle repaints; the next prompt's snapshot sees the file.
+            Assert.False(definition.IsVisible(context, 100));
+            context = context with { State = context.State with { } };
             Assert.True(definition.IsVisible(context, 100));
             Assert.False(definition.IsVisible(context with { State = context.State with { FileSystemPath = null } }, 100));
             Assert.True(BlockSelector.RequiredFacts([new BlockSelector(null, definition)]).HasFlag(SessionFacts.Location));

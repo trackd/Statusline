@@ -318,6 +318,9 @@ internal static class StatusLineUpdater {
         liveOptions = null;
         configuration = null;
         initialState = null;
+        frameState = frameSource = null;
+        frameEditor = null;
+        frameRunning = null;
         commandActivity = null;
         message = null;
         EditorContext.Clear(owner);
@@ -377,14 +380,8 @@ internal static class StatusLineUpdater {
                 }
             }
         }
-        EditorContext? editor = EditorContext.Get(options.RunspaceId);
-        CommandActivity? running = commandActivity;
         var context = new BlockContext {
-            State = initialState! with {
-                ViMode = editor?.ViMode,
-                RunningCommand = running?.Name,
-                CommandStartedAt = running?.Started,
-            },
+            State = FrameState(options.RunspaceId),
             PowerShellVersion = options.PowerShellVersion,
             IconSet = options.IconSet,
             SlowProviderWait = TimeSpan.Zero,
@@ -396,6 +393,30 @@ internal static class StatusLineUpdater {
         return BlockEvaluator.Create(options.Selection, context, options.Overrides);
     }
 
+    // Reuses the merged frame state until the snapshot, editor mode or running command changes.
+    // Runs only on the render thread.
+    private static StatusLineState FrameState(Guid runspaceId) {
+        StatusLineState source = initialState!;
+        EditorContext? editor = EditorContext.Get(runspaceId);
+        CommandActivity? running = commandActivity;
+        if (frameState is { } cached && ReferenceEquals(frameSource, source) && ReferenceEquals(frameEditor, editor) &&
+            ReferenceEquals(frameRunning, running)) {
+            return cached;
+        }
+        frameSource = source;
+        frameEditor = editor;
+        frameRunning = running;
+        return frameState = source with {
+            ViMode = editor?.ViMode,
+            RunningCommand = running?.Name,
+            CommandStartedAt = running?.Started,
+        };
+    }
+
+    private static StatusLineState? frameState;
+    private static StatusLineState? frameSource;
+    private static EditorContext? frameEditor;
+    private static CommandActivity? frameRunning;
     private static volatile StatusLineState? initialState;
 }
 

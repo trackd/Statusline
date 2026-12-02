@@ -12,7 +12,6 @@ public sealed class EnableStatusLineCommand : PSCmdlet {
     [ArgumentCompleter(typeof(BlockKindCompleter))]
     public object[] Block { get; set; } = ["Cpu", "ProcessMemory", "Clock"];
 
-
     [Parameter]
     [AllowEmptyCollection]
     [ArgumentCompleter(typeof(BlockKindCompleter))]

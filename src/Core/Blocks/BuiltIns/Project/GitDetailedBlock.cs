@@ -1,3 +1,4 @@
 namespace StatusLine.Blocks.BuiltIns.Project;
 
-internal sealed class GitDetailedBlock() : GitBlock(detailed: true);
+/// <summary>Catalog metadata for GitDetailed; evaluation is redirected to the shared Git collector.</summary>
+internal sealed class GitDetailedBlock() : GitBlock(StatusLineBlockKind.GitDetailed);

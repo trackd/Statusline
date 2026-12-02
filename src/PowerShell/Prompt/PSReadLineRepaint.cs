@@ -13,6 +13,9 @@ internal sealed class PSReadLineRepaint {
     private readonly Func<object, int>? initialRow;
     private readonly Func<object, int>? synchronizedInitialRow;
     private readonly Func<object, bool>? isEditing;
+    private readonly Func<bool>? isViMode;
+    private readonly Func<bool>? inViCommandMode;
+    private readonly MethodInfo? invokePrompt;
     private object? singleton;
 
     private PSReadLineRepaint(Type type, FieldInfo field, FieldInfo waiting, MethodInfo render) {
@@ -39,6 +42,17 @@ internal sealed class PSReadLineRepaint {
                 Expression.AndAlso(Expression.AndAlso(Expression.Field(instance, ready), Expression.Not(Expression.Field(instance, accepted))),
                     Expression.Equal(Expression.Field(instance, selection), Expression.Constant(0))), editor).Compile();
         }
+        const BindingFlags PublicStatic = BindingFlags.Public | BindingFlags.Static;
+        if (type.GetMethod("GetOptions", PublicStatic, Type.EmptyTypes) is { } getOptions &&
+            getOptions.ReturnType.GetProperty("EditMode") is { PropertyType.IsEnum: true } editMode &&
+            Enum.GetNames(editMode.PropertyType).Contains("Vi") &&
+            type.GetMethod("InViCommandMode", PublicStatic, Type.EmptyTypes) is { ReturnType: var commandModeType } commandMode && commandModeType == typeof(bool)) {
+            isViMode = Expression.Lambda<Func<bool>>(Expression.Equal(
+                Expression.Property(Expression.Call(getOptions), editMode),
+                Expression.Constant(Enum.Parse(editMode.PropertyType, "Vi")))).Compile();
+            inViCommandMode = commandMode.CreateDelegate<Func<bool>>();
+        }
+        invokePrompt = type.GetMethod("InvokePrompt", BindingFlags.Public | BindingFlags.Static, [typeof(ConsoleKeyInfo?), typeof(object)]);
         Repaint = TryRepaint;
     }
 
@@ -85,6 +99,35 @@ internal sealed class PSReadLineRepaint {
             return null;
         }
     }
+
+    /// <summary>Finds the loaded PSReadLine editor without importing it or running a command.</summary>
+    internal static PSReadLineRepaint? Loaded {
+        get {
+            if (loaded is { } cached) { return cached; }
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies()) {
+                if (assembly.GetName().Name?.StartsWith("Microsoft.PowerShell.PSReadLine", StringComparison.Ordinal) == true &&
+                    assembly.GetType("Microsoft.PowerShell.PSConsoleReadLine", throwOnError: false) is { } type) {
+                    return loaded = Get(type);
+                }
+            }
+            return null;
+        }
+    }
+    private static PSReadLineRepaint? loaded;
+
+    /// <summary>Vi mode name, or null outside Vi editing. Uses PSReadLine's option singleton, not Get-PSReadLineOption.</summary>
+    internal string? ViMode() {
+        if (isViMode is null || inViCommandMode is null) { return null; }
+        try {
+            return isViMode() ? inViCommandMode() ? "NORMAL" : "INSERT" : null;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException) {
+            return null;
+        }
+    }
+
+    /// <summary>Redraws the prompt and current input at a screen row.</summary>
+    internal void InvokePrompt(int row) => invokePrompt?.Invoke(null, [null, row]);
 
     private bool TryRepaint() {
         object? editor = Volatile.Read(ref singleton);
