@@ -16,6 +16,7 @@ internal sealed class CliBlock : IDisposable {
     private StatusLineBlock? block;
     private bool unicode;
     internal string? Error { get; private set; }
+    internal bool HasPendingOutput => output?.IsBusy == true;
     internal string Label => settings.Name ?? settings.Kind ?? settings.Executable!;
 
     internal CliBlock(BlockSettings settings, StatusLineAlignment alignment) {

@@ -163,8 +163,11 @@ internal static partial class Program {
         terminal.Send("tool --slow old");
         _ = terminal.ReadFor(100);
         terminal.Send("\x01\x0btool latest");
-        output = Plain(terminal.ReadFor(2000));
-        Check(output.Contains("HINT:11:tool latest", StringComparison.Ordinal) && !output.Contains("HINT:15:tool --slow old", StringComparison.Ordinal), "Stale asynchronous hint leaked: " + output);
+        output = Plain(terminal.ReadUntil(text => Plain(text).Contains("HINT:11:tool latest", StringComparison.Ordinal)));
+        Check(output.Contains("HINT:11:tool latest", StringComparison.Ordinal), "Latest asynchronous hint did not arrive: " + output +
+            " EDITOR=" + (File.Exists(editorTrace) ? File.ReadAllText(editorTrace) : "missing") +
+            " PROVIDER=" + (File.Exists(providerTrace) ? File.ReadAllText(providerTrace) : "missing"));
+        Check(!output.Contains("HINT:15:tool --slow old", StringComparison.Ordinal), "Stale asynchronous hint leaked: " + output);
         terminal.Send("\x03");
         _ = terminal.ReadFor(500);
         terminal.Send("tool 'unfinished");
@@ -263,8 +266,9 @@ internal static partial class Program {
         terminal.Send("tool --slow old");
         _ = terminal.ReadFor(100);
         terminal.Send("\x01\x0btool latest");
-        output = Plain(terminal.ReadFor(2000));
-        Check(output.Contains("HINT:11:tool latest", StringComparison.Ordinal) && !output.Contains("HINT:15:tool --slow old", StringComparison.Ordinal), "Fish displayed a stale hint: " + output);
+        output = Plain(terminal.ReadUntil(text => Plain(text).Contains("HINT:11:tool latest", StringComparison.Ordinal)));
+        Check(output.Contains("HINT:11:tool latest", StringComparison.Ordinal), "Latest Fish hint did not arrive: " + output);
+        Check(!output.Contains("HINT:15:tool --slow old", StringComparison.Ordinal), "Fish displayed a stale hint: " + output);
         terminal.Send("\x03");
         _ = terminal.ReadFor(500);
         string saved = Path.Combine(fixture.Path, "buffer");

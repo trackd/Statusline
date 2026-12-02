@@ -39,6 +39,7 @@ internal sealed partial class SessionWorker : IDisposable {
     private readonly SemaphoreSlim shellWriteGate = new(1, 1);
     private bool watchEditor;
     private EditorMailbox? editorMailbox;
+    private bool editorWorkPending;
 
     internal SessionWorker(string session, int parentPid, string? config, string? statusFile, bool shellPipes = false) {
         if (shellPipes && !OperatingSystem.IsLinux()) { throw new ArgumentException("Shell pipe channels currently require Linux."); }
@@ -285,6 +286,7 @@ internal sealed partial class SessionWorker : IDisposable {
             if (snapshot is not null) { snapshot.Width = request.Width; }
             activity.Touch();
             string rendered = prompt.Render(request.Path, request.Width, request.Status, request.Duration, false, wait: false, editor: EditorState(request));
+            editorWorkPending = prompt.HasPendingOutput;
             previousEditorFrame = rendered;
             previousEditorRevision = request.InputRevision;
             response.InputRevision = request.InputRevision;
@@ -380,7 +382,10 @@ internal sealed partial class SessionWorker : IDisposable {
                             activity.Touch();
                         }
                     }
-                    if (activity.CheckIdle() || (executing && !options.UpdateDuringCommand)) { continue; }
+                    // Finish publishing input-triggered provider work before idle pauses
+                    // collection; a slow reply must not disappear solely because keys stopped.
+                    bool pendingEditor = editorSnapshot is not null && (editorWorkPending || prompt.HasPendingOutput);
+                    if ((activity.CheckIdle() && !pendingEditor) || (executing && !options.UpdateDuringCommand)) { continue; }
 
                     if (snapshot is not { } current) {
                         continue;
@@ -392,6 +397,7 @@ internal sealed partial class SessionWorker : IDisposable {
                     prompt.Refresh(current.Path, current.Status, current.Duration);
                     if (editorSnapshot is { } edit) {
                         string rendered = prompt.Render(edit.Path, edit.Width, edit.Status, edit.Duration, false, wait: false, editor: EditorState(edit));
+                        editorWorkPending = prompt.HasPendingOutput;
                         if (rendered != previousEditorFrame || edit.InputRevision != previousEditorRevision) {
                             previousEditorFrame = rendered;
                             previousEditorRevision = edit.InputRevision;

@@ -108,6 +108,16 @@ internal sealed class LinuxTerminal : IDisposable {
         throw new IOException("PTY prompt timeout. Transcript: " + transcript);
     }
 
+    internal string ReadUntil(Func<string, bool> condition, int milliseconds = 5000) {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var output = new StringBuilder();
+        while (elapsed.ElapsedMilliseconds < milliseconds) {
+            output.Append(ReadFor(30));
+            if (condition(output.ToString())) { break; }
+        }
+        return output.ToString();
+    }
+
     public void Dispose() {
         _ = Native.kill(-child, 15);
         _ = Native.kill(child, 15);

@@ -5,6 +5,7 @@ namespace StatusLine.Cli;
 
 // One instance per worker layout. Access is serialized by the session gate.
 internal sealed class PreparedPrompt : IDisposable {
+    internal bool HasPendingOutput => selection.Any(block => block.HasPendingOutput);
     private readonly PromptOptions options;
     private readonly CliBlock[] selection;
     private readonly IBuiltInBlock[] refreshing;
