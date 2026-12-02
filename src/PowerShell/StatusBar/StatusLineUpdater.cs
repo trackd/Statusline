@@ -88,7 +88,9 @@ internal static class StatusLineUpdater {
 
     internal static void ClearMessage() {
         lock (OutputGate) {
-            if (owner != System.Management.Automation.Runspaces.Runspace.DefaultRunspace?.InstanceId) { return; }
+            if (liveOptions is null || owner != System.Management.Automation.Runspaces.Runspace.DefaultRunspace?.InstanceId) {
+                throw new InvalidOperationException("No running statusline is owned by the calling runspace.");
+            }
             message = null;
             activity.Touch();
         }

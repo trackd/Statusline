@@ -195,7 +195,14 @@ internal sealed partial class SessionWorker : IDisposable {
                 request.EnvironmentKey = environmentKey;
                 SessionResponse response;
                 lock (gate) {
-                    response = environmentChanged ? new SessionResponse { RestartRequired = true } : Handle(request, cachedPrompt: true);
+                    try {
+                        response = environmentChanged ? new SessionResponse { RestartRequired = true } : Handle(request, cachedPrompt: true);
+                    }
+                    // A rejected editor snapshot (for example a deleted working directory) keeps the session.
+                    // An empty update releases the shell's pending revision without replacing its prompt.
+                    catch (Exception exception) when (command == "edit" && exception is ArgumentException or IOException) {
+                        response = new SessionResponse { InputRevision = request.InputRevision, Output = string.Empty };
+                    }
                 }
 
                 await WriteShellResponse(response, timeout.Token).ConfigureAwait(false);
@@ -372,7 +379,9 @@ internal sealed partial class SessionWorker : IDisposable {
                         watchEditor = false;
                     }
                     if (watchEditor && !executing && snapshot is { } editorBase && editorMailbox?.Read(editorBase) is { } editorRequest) {
-                        editorMailbox.Write(Handle(editorRequest));
+                        // A rejected snapshot (for example a deleted working directory) must not end the session.
+                        try { editorMailbox.Write(Handle(editorRequest)); }
+                        catch (Exception exception) when (exception is ArgumentException or IOException) { }
                     }
                     if (snapshot is { } observed && hostOutput is not null && terminalError is null) {
                         int width = hostOutput.Width(observed.Width);

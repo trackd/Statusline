@@ -33,6 +33,11 @@ if [[ -z ${_statusline_loaded-} ]]; then
         fi
         # Zsh owns both pipe ends; no /proc paths or platform-specific FIFO are needed.
         coproc { exec "$_statusline_executable" serve "${options[@]}"; }
+        # A coprocess is a job: keep the worker out of $jobstates, exit warnings and SIGHUP.
+        local job worker=$!
+        for job in ${(k)jobstates}; do
+            [[ ${jobstates[$job]} == *:$worker=* ]] && disown %$job
+        done
         exec {_statusline_write_fd}>&p || return 1
         exec {_statusline_edit_fd}<&p || return 1
         IFS= read -r -d '' -t 5 -u $_statusline_edit_fd _statusline_session &&
@@ -109,7 +114,7 @@ if [[ -z ${_statusline_loaded-} ]]; then
                 if [[ $result == update && $revision == $_statusline_edit_revision ]] && (( _statusline_edit_active )); then
                     _statusline_edit_waiting=0
                     if [[ "$PREBUFFER$BUFFER" == "$_statusline_edit_line" && $(( $#PREBUFFER + CURSOR )) == $_statusline_edit_cursor &&
-                        $COLUMNS == $_statusline_edit_width && $_statusline_frame != "$frame" ]]; then
+                        $COLUMNS == $_statusline_edit_width && -n $frame && $_statusline_frame != "$frame" ]]; then
                         _statusline_frame=$frame
                         PROMPT='${_statusline_frame}'
                         zle .reset-prompt
@@ -124,8 +129,8 @@ if [[ -z ${_statusline_loaded-} ]]; then
             _statusline_edit_send() {
                 (( _statusline_edit_active )) || return
                 (( _statusline_edit_waiting )) && return
-                local line="$PREBUFFER$BUFFER" mode='' name token command='' expect=1
-                local -i cursor=$(( $#PREBUFFER + CURSOR )) jobs=$#jobstates
+                local line="$PREBUFFER$BUFFER" mode='' name token command='' expect=1 sent=''
+                local -i cursor=$(( $#PREBUFFER + CURSOR )) jobs=$#jobstates sent_cursor=0
                 [[ $KEYMAP == vicmd ]] && mode=NORMAL
                 [[ $KEYMAP == viins || $KEYMAP == main && $_statusline_main_keymap == *viins* ]] && mode=INSERT
                 if [[ $line == "$_statusline_edit_line" && $cursor == $_statusline_edit_cursor &&
@@ -133,7 +138,9 @@ if [[ -z ${_statusline_loaded-} ]]; then
                 _statusline_edit_line=$line _statusline_edit_cursor=$cursor _statusline_edit_width=$COLUMNS _statusline_edit_mode=$mode _statusline_edit_jobs=$jobs
                 (( ++_statusline_edit_revision ))
                 _statusline_edit_waiting=1
-                if (( $#line <= 32768 )); then
+                # Session fields are limited to 64 KiB; an oversized buffer is sent empty.
+                if (( $#line <= 16384 )); then
+                    sent=$line sent_cursor=$cursor
                     local prefix="$PREBUFFER$LBUFFER"
                     for token in ${(z)prefix}; do
                         if [[ $token == '|' || $token == '||' || $token == '&&' || $token == ';' || $token == '&' || $token == $'\n' ]]; then
@@ -152,7 +159,7 @@ if [[ -z ${_statusline_loaded-} ]]; then
                     command=${command:t}
                 fi
                 {
-                    printf '%s\0' edit "$PWD" "${COLUMNS:-120}" "$_statusline_status" "$_statusline_duration" zsh "$line" "$_statusline_external" "$cursor" "$_statusline_edit_revision" "$mode" "$jobs" "$command"
+                    printf '%s\0' edit "$PWD" "${COLUMNS:-120}" "$_statusline_status" "$_statusline_duration" zsh "$sent" "$_statusline_external" "$sent_cursor" "$_statusline_edit_revision" "$mode" "$jobs" "$command"
                     for name in "${_statusline_environment[@]}"; do printf '%s\0' "${(P)name}"; done
                 } >&$_statusline_write_fd 2>/dev/null || _statusline_edit_finish
                 return 0

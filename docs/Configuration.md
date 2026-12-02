@@ -401,7 +401,8 @@ Enable-Prompt
 ```
 
 Messages temporarily replace the status row and restore its configured blocks on expiry or
-ClearMessage. A newer message replaces the previous one. Duration must be positive; the default
+ClearMessage. A newer message replaces the previous one. Both methods throw when the calling
+runspace does not own a running statusline. Duration must be positive; the default
 is 4,000 milliseconds. Automatic completion messages are disabled by default (threshold zero)
 and use command duration/status supplied by Enable-Prompt. They do not send desktop notifications.
 

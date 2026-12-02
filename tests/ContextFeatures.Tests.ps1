@@ -144,6 +144,9 @@ Describe 'Temporary status messages' -Tag Contract {
         [StatusLine.StatusBar]::ClearMessage()
         Wait-RefreshCondition { (Read-TestStatusFile -Path $path) -notmatch 'Clear this' }
         { [StatusLine.StatusBar]::ShowMessage('invalid', 0) } | Should -Throw
+        Disable-StatusLine
+        { [StatusLine.StatusBar]::ShowMessage('stopped') } | Should -Throw '*No running statusline*'
+        { [StatusLine.StatusBar]::ClearMessage() } | Should -Throw '*No running statusline*'
     }
 
     It 'shows completion messages only at the configured duration threshold' {

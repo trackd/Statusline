@@ -77,7 +77,8 @@ internal sealed class CliBlock : IDisposable {
         else {
             var sample = output!.Read(context.State, ReadAsync, TimeSpan.FromMilliseconds(settings.IntervalMilliseconds),
                 TimeSpan.FromMilliseconds(settings.TimeoutMilliseconds ?? context.BlockTimeoutMilliseconds), wait ? context.SlowProviderWait : TimeSpan.Zero,
-                scope: context.State);
+                // Hints discard replies for older input; other providers keep their interval and reset per directory.
+                scope: settings.Commands.Length > 0 ? context.State : context.State.FileSystemPath);
             error = sample.Error;
             content = sample.HasValue ? new BlockContent("", sample.Value!, alignment, Color.Gray) : null;
         }

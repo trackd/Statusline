@@ -220,6 +220,7 @@ public sealed class PromptSession {
         }
 
         int? completedCode = null;
+        TimeSpan? completedDuration = null;
         // The prompt wrapper already supplies the location below. Capture only the remaining
         // facts needed by either surface, rather than resolving the same provider path twice.
         SessionFacts facts = (session.layout.RequiredFacts | StatusLineUpdater.RequiredFacts(runspace.InstanceId)) & ~SessionFacts.Location;
@@ -241,6 +242,7 @@ public sealed class PromptSession {
             };
             if (session.commandPending) {
                 completedCode = code;
+                completedDuration = history.Duration;
             }
         }
         else if (session.commandPending) {
@@ -248,8 +250,9 @@ public sealed class PromptSession {
             state = state with { LastExitCode = completedCode };
         }
 
+        // Without a new history entry the snapshot duration belongs to an earlier command.
         if (completedCode is { } result) {
-            StatusLineUpdater.CommandCompleted(runspace.InstanceId, result, state.LastDuration);
+            StatusLineUpdater.CommandCompleted(runspace.InstanceId, result, completedDuration);
         }
         session.commandPending = false;
         session.snapshot = state;
