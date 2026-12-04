@@ -92,6 +92,39 @@ public sealed class TerminalSynchronizationTests {
         }
     }
 
+    [Fact]
+    public void ManagedWriteUsesTheConsoleOutputLock() {
+        Exception? failure = null;
+        using var completed = new ManualResetEventSlim();
+        var writer = new Thread(() => {
+            try {
+                Terminal.Write("test");
+            }
+            catch (Exception exception) {
+                failure = exception;
+            }
+            finally {
+                completed.Set();
+            }
+        }) { IsBackground = true };
+
+        try {
+            lock (Console.Out) {
+                writer.Start();
+                Assert.True(SpinWait.SpinUntil(() => completed.IsSet ||
+                    (writer.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(5)),
+                    "The managed writer did not reach the output lock.");
+                Assert.False(completed.IsSet, "The managed writer bypassed the output lock.");
+            }
+
+            Assert.True(completed.Wait(TimeSpan.FromSeconds(5)), "The managed writer did not resume after output unlocked.");
+            Assert.Null(failure);
+        }
+        finally {
+            writer.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+
     private static void AssertCompletesWhileOutputLocked(Action action) {
         Exception? failure = null;
         var worker = new Thread(() => {

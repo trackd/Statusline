@@ -31,8 +31,10 @@ internal static class Terminal {
 
     public static void Write(ReadOnlySpan<char> sequence) {
         lock (WriteLock) {
-            Console.Out.Write(sequence);
-            Console.Out.Flush();
+            lock (Console.Out) {
+                Console.Out.Write(sequence);
+                Console.Out.Flush();
+            }
         }
     }
 }
