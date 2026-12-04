@@ -49,20 +49,19 @@ internal sealed class StatusLineOutput {
 
     /// <summary>Draws <paramref name="blocks"/> unless <paramref name="source"/> has been replaced meanwhile.</summary>
     public void Draw(IReadOnlyList<StatusLineBlock> blocks, UpdaterOptions source) {
-        int width = Terminal.Width;
         string path;
         lock (StatusLineUpdater.OutputGate) {
             // A configuration update may have overtaken provider collection.
-            if (!StatusLineUpdater.IsLive(source)) {
+            if (token.IsCancellationRequested || !StatusLineUpdater.IsLive(source)) {
                 return;
             }
 
             if (options.Target == StatusLineTarget.HostWritable) {
-                DrawHost(blocks, width);
+                DrawHost(blocks);
                 return;
             }
 
-            if (options.Target != StatusLineTarget.File || !Render(blocks, width, StatusLineFraming.Reset)) {
+            if (options.Target != StatusLineTarget.File || !Render(blocks, Terminal.Width, StatusLineFraming.Reset)) {
                 return;
             }
 
@@ -79,12 +78,12 @@ internal sealed class StatusLineOutput {
         }
     }
 
-    private void DrawHost(IReadOnlyList<StatusLineBlock> blocks, int width) {
+    private void DrawHost(IReadOnlyList<StatusLineBlock> blocks) {
         if (!StatusLineUpdater.CanDrawHost(options, token)) {
             return;
         }
 
-        if (Render(blocks, width, StatusLineFraming.HostWritable)) {
+        if (Render(blocks, Terminal.Width, StatusLineFraming.HostWritable)) {
             hostPending = true;
         }
 
@@ -96,13 +95,16 @@ internal sealed class StatusLineOutput {
     // Called on the foreground runspace, while PSReadLine is processing a refresh event.
     internal void FlushPending() {
         lock (StatusLineUpdater.OutputGate) {
+            if (!StatusLineUpdater.CanDrawHost(options, token)) {
+                return;
+            }
             if (renderedOptions is not null && renderedWidth != Terminal.Width) {
                 hostPending = false;
                 resizePending = true;
                 StatusLineUpdater.RefreshAfterResize();
                 return;
             }
-            if (hostPending && StatusLineUpdater.CanDrawHost(options, token)) {
+            if (hostPending) {
                 WriteHost();
             }
         }

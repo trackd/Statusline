@@ -12,9 +12,10 @@ internal static class BlockEvaluator {
 
     internal static void AppendTo(List<StatusLineBlock> blocks, IReadOnlyList<BlockSelector> selection,
         BlockContext context, BlockOverrides overrides, StatusLineAlignment? groupAlignment = null) {
+        int? width = context.Width;
         for (int index = 0; index < selection.Count; index++) {
             BlockSelector selector = selection[index];
-            if (selector.Definition is { } policy && !policy.IsVisible(context, context.Width ?? Terminal.Width)) {
+            if (selector.Definition is { } policy && !policy.IsVisible(context, width ??= Terminal.Width)) {
                 continue;
             }
             StatusLineAlignment? placement = groupAlignment ?? selector.Alignment;

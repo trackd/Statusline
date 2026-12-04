@@ -336,6 +336,9 @@ internal static class StatusLineUpdater {
             lock (OutputGate) {
                 paused = !IsCommandExecuting &&
                 activity.CheckIdle() && message is null;
+                // Visibility policies can also query width while collecting blocks.
+                // Skip collection as well as drawing while host output is suspended.
+                paused |= options.Target == StatusLineTarget.HostWritable && !CanDrawHost(options, token);
             }
 
             if (paused) {

@@ -13,8 +13,12 @@ internal static class Terminal {
     public static int Width {
         get {
             try {
-                int width = Console.WindowWidth;
-                return width > 0 ? width : 120;
+                // ConPTY can emit a cursor query during a size read. Serialize it with
+                // managed output so that query cannot interrupt an in-progress write.
+                lock (Console.Out) {
+                    int width = Console.WindowWidth;
+                    return width > 0 ? width : 120;
+                }
             }
             catch (Exception exception) when (exception is IOException or PlatformNotSupportedException) {
                 return 120;
