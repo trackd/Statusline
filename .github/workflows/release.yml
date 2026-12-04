@@ -8,6 +8,15 @@ on:
         type: choice
         options: [module-and-cli, cli-only]
         default: module-and-cli
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: module-and-cli
+      increment:
+        description: Version component to increment (Minor or Build)
+        type: string
+        default: Minor
 
 permissions:
   contents: read
@@ -37,6 +46,7 @@ jobs:
         id: version
         env:
           RELEASE_MODE: ${{ inputs.mode }}
+          VERSION_INCREMENT: ${{ inputs.increment || 'Minor' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -64,12 +74,7 @@ jobs:
               if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
               $publishedVersions = @()
           }
-          foreach ($publishedVersion in $publishedVersions) {
-              if ($publishedVersion -like '*-*') { continue }
-              $published = [version](($publishedVersion -split '\+', 2)[0])
-              if ($published -gt $baseVersion) { $baseVersion = $published }
-          }
-          $version = [version]::new($baseVersion.Major, $baseVersion.Minor + 1, 0)
+          $version = ./.github/Get-NextReleaseVersion.ps1 -Version $baseVersion -PublishedVersion $publishedVersions -Increment $env:VERSION_INCREMENT
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: $version"
 
