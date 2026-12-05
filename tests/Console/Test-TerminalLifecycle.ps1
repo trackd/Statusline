@@ -31,7 +31,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
     throw 'This regression check requires a fresh Windows process with native console handles.'
 }
-Import-Module PSReadLine -RequiredVersion 2.4.5
+Import-Module PSReadLine -MinimumVersion 2.4.5
 Set-PSReadLineOption -HistorySaveStyle SaveNothing -PredictionSource None
 Import-Module -Name (Resolve-Path -LiteralPath $ModulePath).Path
 Add-Type -Path "$PSScriptRoot/ConsoleProbe.cs"

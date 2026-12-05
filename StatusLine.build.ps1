@@ -72,7 +72,7 @@ task ModuleFiles {
 }
 
 task GenerateHelp -If (-not $SkipHelp.IsPresent) {
-    Import-Module Microsoft.PowerShell.PlatyPS -RequiredVersion 1.0.1 -ErrorAction Stop
+    Import-Module Microsoft.PowerShell.PlatyPS -MinimumVersion 1.0.3 -ErrorAction Stop
 
     $helpOutputPath = Join-Path $folders.OutputPath 'en-US'
     $tempOutputPath = Join-Path $helpOutputPath 'temp'
@@ -96,7 +96,7 @@ task CleanAfter {
 }
 
 task Test -If (-not $SkipTests.IsPresent) {
-    Import-Module Pester -RequiredVersion 6.3.0 -ErrorAction Stop
+    Import-Module Pester -MinimumVersion 6.3.0 -ErrorAction Stop
     $pesterConfig = New-PesterConfiguration
     $pesterConfig.Run.Path = $folders.TestPath
     $pesterConfig.Run.Throw = $true
