@@ -95,7 +95,8 @@ internal sealed class StatusLineOutput {
     // Called on the foreground runspace, while PSReadLine is processing a refresh event.
     internal void FlushPending() {
         lock (StatusLineUpdater.OutputGate) {
-            if (!StatusLineUpdater.CanDrawHost(options, token)) {
+            // Idle pauses provider updates, but a foreground resize must still wake them.
+            if (!StatusLineUpdater.CanDrawHost(options, token, allowIdle: true)) {
                 return;
             }
             if (renderedOptions is not null && renderedWidth != Terminal.Width) {
@@ -104,7 +105,7 @@ internal sealed class StatusLineOutput {
                 StatusLineUpdater.RefreshAfterResize();
                 return;
             }
-            if (hostPending) {
+            if (hostPending && StatusLineUpdater.CanDrawHost(options, token)) {
                 WriteHost();
             }
         }

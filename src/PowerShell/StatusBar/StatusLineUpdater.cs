@@ -132,6 +132,7 @@ internal static class StatusLineUpdater {
     }
 
     public static void Start(UpdaterOptions options, PSEventManager events) {
+        Terminal.CaptureSize();
         lock (Gate) {
             if (thread is not null && owner != options.RunspaceId) {
                 if (thread.IsAlive) {
@@ -365,8 +366,8 @@ internal static class StatusLineUpdater {
     // The caller holds OutputGate.
     internal static bool IsLive(UpdaterOptions options) => ReferenceEquals(options, liveOptions);
 
-    internal static bool CanDrawHost(UpdaterOptions options, CancellationToken token) =>
-        !token.IsCancellationRequested && !foregroundOutput && (!activity.IsIdle || message is not null) && (!IsCommandExecuting || options.UpdateDuringCommand);
+    internal static bool CanDrawHost(UpdaterOptions options, CancellationToken token, bool allowIdle = false) =>
+        !token.IsCancellationRequested && !foregroundOutput && (allowIdle || !activity.IsIdle || message is not null) && (!IsCommandExecuting || options.UpdateDuringCommand);
 
     internal static void ReportError(string? error) =>
         LastError = error;
@@ -391,6 +392,7 @@ internal static class StatusLineUpdater {
             RunspaceId = options.RunspaceId,
             BlockTimeoutMilliseconds = options.BlockTimeoutMilliseconds,
             WeatherLocation = options.WeatherLocation,
+            Width = Terminal.Width,
         };
 
         return BlockEvaluator.Create(options.Selection, context, options.Overrides);

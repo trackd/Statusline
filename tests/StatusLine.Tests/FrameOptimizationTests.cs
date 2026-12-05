@@ -4,7 +4,24 @@ using Xunit;
 
 namespace StatusLine.Tests;
 
-public sealed class FrameOptimizationTests {
+public sealed partial class FrameOptimizationTests {
+    [System.Text.RegularExpressions.GeneratedRegex("\e\\[[0-9;]*m")]
+    private static partial System.Text.RegularExpressions.Regex AnsiStyles();
+
+    [Theory]
+    [InlineData(10, "1234567> ")]
+    [InlineData(3, "> ")]
+    [InlineData(2, ">")]
+    public void CachedTransientRefitsAfterResizeAndKeepsItsSymbol(int width, string expected) {
+        string[] text = ["\e[32m> \e[0m", "\e[31m> \e[0m"];
+        string prompt = "\e[34m123456789012345" + text[0];
+        (string fitted, string[] metadata) = PromptRenderer.FitTransient(prompt, text, width);
+        Assert.Equal(expected, AnsiStyles().Replace(fitted, string.Empty));
+        Assert.EndsWith(metadata[0], fitted);
+        Assert.Equal(TerminalText.Measure(metadata[0]), TerminalText.Measure(metadata[1]));
+        Assert.True(TerminalText.Measure(fitted) < width);
+    }
+
     [Fact]
     public void PromptGroupsOverrideDefinitionAlignmentWithoutCreatingAnIntermediateBlock() {
         using var definition = new StatusLineBlockDefinition("history", "", TimeSpan.Zero, StatusLineBlockKind.HistoryId) {

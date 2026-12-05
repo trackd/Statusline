@@ -87,47 +87,21 @@ Describe 'Context and responsive blocks' -Tag Contract {
         }
     }
 
-    It 'does not refresh editor mode owned by <State> from a queued idle refresh' -ForEach @(
-        @{ State = 'line acceptance'; AcceptedInput = $true; SelectionCount = 0 }
-        @{ State = 'completion menu'; AcceptedInput = $false; SelectionCount = 1 }
-    ) {
-        param($AcceptedInput, $SelectionCount)
+    It 'ignores queued idle observation after the reader returns' {
         Import-Module PSReadLine
-        $editorType = [Microsoft.PowerShell.PSConsoleReadLine]
-        $instanceFlags = [Reflection.BindingFlags]'Instance,NonPublic'
-        $staticFlags = [Reflection.BindingFlags]'Static,NonPublic'
-        $editor = $editorType.GetField('_singleton', $staticFlags).GetValue($null)
-        $ready = $editorType.GetField('_readLineReady', $instanceFlags)
-        $accepted = $editorType.GetField('_inputAccepted', $instanceFlags)
-        $selection = $editorType.GetField('_visualSelectionCommandCount', $instanceFlags)
-        $oldReady = $ready.GetValue($editor)
-        $oldAccepted = $accepted.GetValue($editor)
-        $oldSelection = $selection.GetValue($editor)
         $runspace = [runspace]::DefaultRunspace
-        $action = { [StatusLine.ForegroundRefresh]::Tick($runspace.InstanceId) }
         try {
             Enable-Prompt -Left ViMode -ShellIntegration None
             $null = & prompt
             [StatusLine.StatusLineActivity]::BeginReadLine($runspace.InstanceId)
-            [StatusLine.PromptSession]::SetReading($runspace, $true)
             [StatusLine.StatusLineActivity]::ObserveEditorMode($runspace.InstanceId, 'NORMAL')
-            # AcceptLine clears predictions before the enclosing ReadLine call returns.
-            $ready.SetValue($editor, $true)
-            $accepted.SetValue($editor, $AcceptedInput)
-            $selection.SetValue($editor, $SelectionCount)
-            { & $action } | Should -Not -Throw
+            [StatusLine.StatusLineActivity]::EndReadLine($runspace.InstanceId)
+            [StatusLine.ForegroundRefresh]::Tick($runspace.InstanceId, 'INSERT')
             $contextType = [StatusLine.PromptSession].Assembly.GetType('StatusLine.EditorContext')
-            $context = $contextType.GetMethod('Get', $staticFlags).Invoke($null, @($runspace.InstanceId))
+            $context = $contextType.GetMethod('Get', [Reflection.BindingFlags]'Static,NonPublic').Invoke($null, @($runspace.InstanceId))
             $context.ViMode | Should -BeExactly 'NORMAL'
         }
-        finally {
-            $ready.SetValue($editor, $oldReady)
-            $accepted.SetValue($editor, $oldAccepted)
-            $selection.SetValue($editor, $oldSelection)
-            [StatusLine.PromptSession]::SetReading($runspace, $false)
-            [StatusLine.StatusLineActivity]::EndReadLine($runspace.InstanceId)
-            Disable-Prompt
-        }
+        finally { Disable-Prompt }
     }
 
     It 'shows SSH-only blocks only with an SSH session marker' {

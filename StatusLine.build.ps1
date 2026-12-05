@@ -28,13 +28,18 @@ $script:folders = @{
 }
 
 task Clean {
+    $resolvedOutput = [IO.Path]::GetFullPath($folders.OutputPath)
+    $expectedOutput = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'output'))
+    if ($resolvedOutput -ne $expectedOutput) {
+        throw "Refusing to clean unexpected output directory: $resolvedOutput"
+    }
     if (Test-Path -LiteralPath $folders.OutputPath) {
         Remove-Item -LiteralPath $folders.OutputPath -Recurse -Force
     }
     New-Item -Path $folders.OutputPath -ItemType Directory -Force | Out-Null
 }
 
-task Build {
+task Build Clean, {
     if (-not (Test-Path $folders.CsprojPath)) {
         Write-Warning 'C# project not found, skipping Build'
         return
@@ -59,7 +64,7 @@ task Build {
     foreach ($fwork in $frameworks) {
         exec { dotnet @dotnetArgs --framework $fwork --output $folders.OutputPath }
     }
-}
+}, ModuleFiles
 
 task ModuleFiles {
     Get-ChildItem -LiteralPath $folders.ModuleSourcePath -File |
@@ -67,10 +72,7 @@ task ModuleFiles {
 }
 
 task GenerateHelp -If (-not $SkipHelp.IsPresent) {
-    if (-not (Get-Module -ListAvailable -Name Microsoft.PowerShell.PlatyPS)) {
-        Install-Module -Name Microsoft.PowerShell.PlatyPS -Scope CurrentUser -Force -AllowClobber
-    }
-    Import-Module Microsoft.PowerShell.PlatyPS -ErrorAction Stop
+    Import-Module Microsoft.PowerShell.PlatyPS -MinimumVersion 1.0.3 -ErrorAction Stop
 
     $helpOutputPath = Join-Path $folders.OutputPath 'en-US'
     $tempOutputPath = Join-Path $helpOutputPath 'temp'
@@ -94,7 +96,7 @@ task CleanAfter {
 }
 
 task Test -If (-not $SkipTests.IsPresent) {
-    Import-Module Pester -MinimumVersion 6.0.0 -ErrorAction Stop
+    Import-Module Pester -MinimumVersion 6.3.0 -ErrorAction Stop
     $pesterConfig = New-PesterConfiguration
     $pesterConfig.Run.Path = $folders.TestPath
     $pesterConfig.Run.Throw = $true
@@ -238,5 +240,5 @@ task NativePackage -Jobs NativeLinuxPackage, NativeMacPackage
 
 task Native -Jobs NativePackage
 
-task All -Jobs Clean, Build, ModuleFiles, GenerateHelp, CleanAfter, Test, DotNetTest
-task BuildAndTest -Jobs Clean, Build, ModuleFiles, CleanAfter, Test, DotNetTest
+task All -Jobs Build, GenerateHelp, CleanAfter, Test, DotNetTest
+task BuildAndTest -Jobs Build, CleanAfter, Test, DotNetTest
