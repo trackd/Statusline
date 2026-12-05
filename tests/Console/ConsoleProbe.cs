@@ -6,6 +6,8 @@ using System.Threading;
 
 // Test-only adapter: feed this process's console, never another terminal window.
 public static class ConsoleProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Coord { public short X; public short Y; }
     [StructLayout(LayoutKind.Explicit, Size = 20)]
     private struct InputRecord {
         [FieldOffset(0)] public ushort EventType;
@@ -19,9 +21,24 @@ public static class ConsoleProbe {
     private static extern IntPtr GetStdHandle(int standardHandle);
     [DllImport("user32.dll", EntryPoint = "VkKeyScanW", CharSet = CharSet.Unicode)]
     private static extern short VirtualKeyForCharacter(char character);
+    [DllImport("kernel32.dll", EntryPoint = "ReadConsoleOutputCharacterW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReadCharacters(IntPtr handle, [Out] char[] text, uint length, Coord position, out uint read);
     [DllImport("kernel32.dll", EntryPoint = "WriteConsoleInputW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WriteConsoleInput(IntPtr handle, InputRecord[] records, uint count, out uint written);
+
+    public static string[] ReadRows(int width, int height) {
+        var rows = new string[height];
+        for (short y = 0; y < height; y++) {
+            var text = new char[width];
+            if (!ReadCharacters(GetStdHandle(-11), text, (uint)width, new Coord { Y = y }, out uint read)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            rows[y] = new string(text, 0, (int)read).TrimEnd();
+        }
+        return rows;
+    }
 
     public static void Type(string text) {
         var records = new InputRecord[text.Length * 2];

@@ -40,7 +40,7 @@ Describe 'Prompt rendering and lifecycle' -Tag Contract {
             [StatusLine.PromptSession]::BeginResize($runspace) | Should -BeFalse
             [StatusLine.PromptSession]::SetReading($runspace, $true)
             [StatusLine.PromptSession]::BeginResize($runspace) | Should -BeTrue
-            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly 'full> '
+            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly "full> `e[0J"
             [StatusLine.PromptSession]::EndResize($runspace)
             [StatusLine.PromptSession]::BeginResize($runspace) | Should -BeFalse
         }
@@ -121,7 +121,7 @@ Describe 'Prompt rendering and lifecycle' -Tag Contract {
             }) -ShellIntegration Osc133
             $runspace = [runspace]::DefaultRunspace
             [StatusLine.PromptSession]::TryBeginTransient($runspace, $_) | Should -BeTrue
-            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly 'compact> '
+            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly "compact> `e[0J"
         }
         finally {
             [StatusLine.PromptSession]::EndTransient([runspace]::DefaultRunspace)
@@ -277,7 +277,7 @@ Describe 'Prompt rendering and lifecycle' -Tag Contract {
             Enable-Prompt -Configuration ((New-TestPromptConfiguration @{ ContextSymbol = ''; InputLinePrefix = '';  Symbol = '> '; TransientSymbol = '> '; Transient = $false })) -Transient -ShellIntegration None
             $global:LASTEXITCODE = 5
             [StatusLine.PromptSession]::BeginTransient([runspace]::DefaultRunspace)
-            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly '> '
+            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly "> `e[0J"
             $global:LASTEXITCODE | Should -Be 5
         }
         finally {

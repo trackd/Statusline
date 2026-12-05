@@ -87,7 +87,7 @@ Describe 'Cached transient blocks' -Tag Contract {
         Enable-Prompt -Configuration $configuration -TransientBlock @()
         $null = & prompt
         [StatusLine.PromptSession]::BeginTransient([runspace]::DefaultRunspace)
-        ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly 'tiny> '
+        ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly "tiny> `e[0J"
     }
 }
 

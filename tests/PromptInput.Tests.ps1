@@ -108,7 +108,7 @@ Describe 'Prompt input hook ownership' -Tag Contract {
         try {
             [StatusLine.PromptSession]::SetReading($runspace, $true)
             [StatusLine.PromptSession]::TryBeginTransient($runspace, '') | Should -BeTrue
-            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly 'compact> '
+            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly "compact> `e[0J"
         }
         finally {
             [StatusLine.PromptSession]::EndTransient($runspace)

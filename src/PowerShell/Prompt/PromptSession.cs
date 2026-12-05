@@ -232,6 +232,9 @@ public sealed class PromptSession {
                 (compact, text) = PromptRenderer.FitTransient(compact, text, width);
             }
             UpdatePromptOptions(transientSession, 1, text);
+            // InvokePrompt resets PSReadLine's previous render footprint before drawing input.
+            // Clear the old input/predictions from the new prompt's input anchor.
+            compact += "\e[0J";
             if (!transientSession.transientMarks) {
                 return compact;
             }
@@ -253,7 +256,7 @@ public sealed class PromptSession {
             resizingSession.viMode = input?.ViMode;
             resizingSession.transientPrompt = PromptRenderer.Render(resizingSession.layout, resizeContext, width, true, out string transientSymbol);
             resizingSession.transientPromptText = PromptRenderer.PromptText(resizingSession.layout, resizeContext, transientSymbol);
-            return resized;
+            return resized + "\e[0J";
         }
         StatusLineActivity.BeginPrompt(runspace.InstanceId);
         StatusLineActivity.PromptReady(runspace.InstanceId);
@@ -443,8 +446,6 @@ public sealed class PromptSession {
             if ($text.Length -eq 0) {
                 $row = [Console]::GetCursorPosition().Item2 - $options.ExtraPromptLineCount
                 if ($row -lt [Console]::WindowTop) { throw 'The prompt origin is outside the visible buffer.' }
-                [Console]::SetCursorPosition(0, $row)
-                [Console]::Write("`e[0J")
                 [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, $row)
             }
             else {

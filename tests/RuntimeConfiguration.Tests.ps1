@@ -73,11 +73,11 @@ Describe 'Live prompt configuration' -Tag Contract {
         $null = & prompt
         [StatusLine.Prompt]::SetBlocks('Transient', @($next))
         [StatusLine.PromptSession]::BeginTransient([runspace]::DefaultRunspace)
-        ((& prompt) -replace '[[0-9;]*m') | Should -BeExactly 'OLD> '
+        ((& prompt) -replace '[[0-9;]*m') | Should -BeExactly "OLD> `e[0J"
         [StatusLine.PromptSession]::EndTransient([runspace]::DefaultRunspace)
         $null = & prompt
         [StatusLine.PromptSession]::BeginTransient([runspace]::DefaultRunspace)
-        ((& prompt) -replace '[[0-9;]*m') | Should -BeExactly 'NEW> '
+        ((& prompt) -replace '[[0-9;]*m') | Should -BeExactly "NEW> `e[0J"
         [StatusLine.PromptSession]::EndTransient([runspace]::DefaultRunspace)
     }
 
