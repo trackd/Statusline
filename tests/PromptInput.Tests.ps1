@@ -130,6 +130,18 @@ Describe 'Prompt input hook ownership' -Tag Contract {
         (Get-PSReadLineKeyHandler -Chord Ctrl+c).Function | Should -BeExactly 'CustomCancel'
     }
 
+    It 'wraps and restores Vi accept-or-exit bindings in both keymaps' {
+        Set-PSReadLineOption -EditMode Vi
+        Enable-Prompt -Configuration $configuration
+        $bindings = @(Get-PSReadLineKeyHandler -Bound | Where-Object Key -In 'Ctrl+d', '<Ctrl+d>')
+        $bindings.Count | Should -Be 2
+        foreach ($binding in $bindings) { $binding.Function | Should -Match '^StatusLineAccept_' }
+        Disable-Prompt
+        $bindings = @(Get-PSReadLineKeyHandler -Bound | Where-Object Key -In 'Ctrl+d', '<Ctrl+d>')
+        $bindings.Count | Should -Be 2
+        foreach ($binding in $bindings) { $binding.Function | Should -BeExactly 'ViAcceptLineOrExit' }
+    }
+
     It 'publishes exit-code colors and a parse-error variant through PromptText' {
         Enable-Prompt -Left @() -Right @() -Symbol '> ' -TransientSymbol 'tiny> ' -ColorSymbolByExitCode -ShellIntegration None
         $runspace = [runspace]::DefaultRunspace

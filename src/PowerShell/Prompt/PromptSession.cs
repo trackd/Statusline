@@ -414,6 +414,7 @@ public sealed class PromptSession {
         $options = $null
         $optionState = $null
         $handlers = @()
+        $readerState = [pscustomobject]@{ ExitRequested = $false }
         if (Get-Module PSReadLine) {
             $options = Get-PSReadLineOption
             $ownedText = [string[]]@($symbol)
@@ -458,6 +459,7 @@ public sealed class PromptSession {
         if ($oldReadLine) {
             $readLine = {
                 $runspace = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace
+                $readerState.ExitRequested = $false
                 [StatusLine.StatusLineActivity]::BeginReadLine($runspace.InstanceId)
                 try {
                     [StatusLine.PromptSession]::SetReading($runspace, $true)
@@ -467,6 +469,7 @@ public sealed class PromptSession {
                     [StatusLine.PromptSession]::SetReading($runspace, $false)
                     [StatusLine.StatusLineActivity]::EndReadLine($runspace.InstanceId)
                 }
+                if ($readerState.ExitRequested) { $line = 'exit' }
                 [StatusLine.PromptSession]::CommandAccepted($runspace, $line)
                 $line
             }.GetNewClosure()
@@ -476,6 +479,7 @@ public sealed class PromptSession {
             # Custom scripts and validating handlers retain their existing semantics.
             # They can opt into transience through TryBeginTransient/EndTransient around InvokePrompt.
             $nativeFunctions = @('AcceptLine', 'ViAcceptLine', 'AcceptAndGetNext', 'CancelLine', 'CopyOrCancelLine')
+            if ($oldReadLine) { $nativeFunctions += 'ViAcceptLineOrExit' }
             foreach ($handler in (Get-PSReadLineKeyHandler -Bound | Where-Object Function -in $nativeFunctions)) {
                 $nativeFunction = $handler.Function
                 $cancelling = $nativeFunction -in 'CancelLine', 'CopyOrCancelLine'
@@ -500,6 +504,7 @@ public sealed class PromptSession {
                             [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$ast, [ref]$tokens, [ref]$parseErrors, [ref]$cursor)
                             $eligible = -not @($parseErrors | Where-Object IncompleteInput).Count
                             $text = $ast.Extent.Text
+                            if ($nativeFunction -eq 'ViAcceptLineOrExit' -and $text.Length -eq 0) { $eligible = $false }
                         }
                         if ($eligible -and [StatusLine.PromptSession]::IsTransientEnabled($runspace) -and
                             [StatusLine.PromptSession]::TryBeginTransient($runspace, $text)) {
@@ -515,6 +520,15 @@ public sealed class PromptSession {
                             switch ($nativeFunction) {
                                 'AcceptLine' { [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine($key, $arg) }
                                 'ViAcceptLine' { [Microsoft.PowerShell.PSConsoleReadLine]::ViAcceptLine($key, $arg) }
+                                'ViAcceptLineOrExit' {
+                                    if ($text.Length -eq 0) {
+                                        # PSReadLine returns 'exit' for EOF. Its native ExitException
+                                        # would become a custom-handler error through a ScriptBlock.
+                                        $readerState.ExitRequested = $true
+                                        [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine($key, $arg)
+                                    }
+                                    else { [Microsoft.PowerShell.PSConsoleReadLine]::ViAcceptLineOrExit($key, $arg) }
+                                }
                                 'AcceptAndGetNext' { [Microsoft.PowerShell.PSConsoleReadLine]::AcceptAndGetNext($key, $arg) }
                                 'CancelLine' { [Microsoft.PowerShell.PSConsoleReadLine]::CancelLine($key, $arg) }
                                 'CopyOrCancelLine' { [Microsoft.PowerShell.PSConsoleReadLine]::CopyOrCancelLine($key, $arg) }

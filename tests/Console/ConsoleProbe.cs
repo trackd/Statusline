@@ -29,7 +29,8 @@ public static class ConsoleProbe {
             short key = VirtualKeyForCharacter(text[i]);
             var record = new InputRecord { EventType = 1, KeyDown = 1, RepeatCount = 1,
                 VirtualKey = key == -1 ? (ushort)0 : (ushort)(key & 255), UnicodeChar = text[i],
-                ControlKeyState = key != -1 && (key & 256) != 0 ? 0x10u : 0u };
+                ControlKeyState = key == -1 ? 0u :
+                    ((key & 256) != 0 ? 0x10u : 0u) | ((key & 512) != 0 ? 0x08u : 0u) | ((key & 1024) != 0 ? 0x02u : 0u) };
             records[i * 2] = record;
             record.KeyDown = 0;
             records[i * 2 + 1] = record;

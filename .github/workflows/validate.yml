@@ -68,7 +68,10 @@ jobs:
 
       - name: Check native console lifecycle
         if: matrix.os == 'windows-latest'
-        run: ./tests/Console/Invoke-TerminalLifecycle.ps1 -ModulePath ./output/StatusLine.psd1
+        run: |
+          ./tests/Console/Invoke-TerminalLifecycle.ps1 -ModulePath ./output/StatusLine.psd1
+          ./tests/Console/Invoke-TerminalLifecycle.ps1 -ModulePath ./output/StatusLine.psd1 -InputCase Typed,Empty -AcceptanceMode ViInsertCtrlD
+          ./tests/Console/Invoke-TerminalLifecycle.ps1 -ModulePath ./output/StatusLine.psd1 -InputCase Typed,Empty -AcceptanceMode ViCommandCtrlD
 
       - name: Attach failed test results
         if: failure()
