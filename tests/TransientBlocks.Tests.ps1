@@ -110,8 +110,6 @@ Describe 'Implicit transient enablement' -Tag Contract {
         }
         if ($Disabled) { $options.Transient = $false }
         Enable-Prompt @options
-        $row = [StatusLine.PromptSession]::GetTransientRow([runspace]::DefaultRunspace, 'abc', 4, 80, 10, '>> ')
-        if ($Disabled) { $row | Should -BeNullOrEmpty }
-        else { $row | Should -Be 9 }
+        [StatusLine.PromptSession]::IsTransientEnabled([runspace]::DefaultRunspace) | Should -Be (-not $Disabled)
     }
 }

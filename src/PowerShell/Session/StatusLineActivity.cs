@@ -84,6 +84,7 @@ public static class StatusLineActivity {
         // PSReadLine can invoke prompt again while the same reader is editing.
         // There is no subsequent BeginReadLine to release a command-boundary guard.
         if (readerOwner == runspaceId) { return; }
+        Terminal.CaptureSize();
         if (installation?.Properties["ReadLine"]?.Value is not null) {
             StatusLineUpdater.SetForegroundOutput(runspaceId, true);
         }

@@ -7,6 +7,10 @@ internal static class PromptRenderer {
     internal const int MinimumInputCells = 20;
 
     public static string Render(PromptLayout layout, BlockContext context, int width, bool transient, bool includeTransientBlocks = true) {
+        return Render(layout, context, width, transient, out _, includeTransientBlocks);
+    }
+
+    internal static string Render(PromptLayout layout, BlockContext context, int width, bool transient, out string effectiveSymbol, bool includeTransientBlocks = true) {
         PromptConfiguration configuration = layout.Configuration;
         if (context.Width != width || context.BlockTimeoutMilliseconds != configuration.BlockTimeoutMilliseconds ||
             context.WeatherLocation != configuration.WeatherLocation ||
@@ -22,6 +26,7 @@ internal static class PromptRenderer {
         string symbol = transient ? layout.TransientSymbol : layout.Symbol;
         symbol = TerminalText.Clip(symbol, Math.Max(1, width - 1)).Sequence;
         if (transient) {
+            effectiveSymbol = symbol;
             string sequence = string.Empty;
             if (includeTransientBlocks && layout.Transient.Length > 0) {
                 var selected = new List<StatusLineBlock>(layout.Transient.Length);
@@ -46,7 +51,8 @@ internal static class PromptRenderer {
         }
 
         int available = Math.Max(0, width - 1);
-        string input = RenderInput(layout, context, available, symbol);
+        string input = RenderInput(layout, context, available, ref symbol);
+        effectiveSymbol = symbol;
         if (layout.Rows == 2) {
             string prefix = configuration.ConnectRows ? TerminalText.Clip(layout.ContextSymbol, available).Sequence : string.Empty;
             string contextRow = StatusLineRenderer.RenderBlocks(colored, available - TerminalText.Measure(prefix), configuration.BlockSeparator, configuration.Style, useCursorPositioning: false, textContrast: configuration.TextContrast, roundOuterEdges: true);
@@ -68,7 +74,7 @@ internal static class PromptRenderer {
         return Sequence + Vt.Reset + input;
     }
 
-    private static string RenderInput(PromptLayout layout, BlockContext context, int available, string symbol) {
+    private static string RenderInput(PromptLayout layout, BlockContext context, int available, ref string symbol) {
         PromptConfiguration configuration = layout.Configuration;
         List<StatusLineBlock>? blocks = null;
         if (layout.Input.Length > 0) {
@@ -109,6 +115,19 @@ internal static class PromptRenderer {
         finally {
             StringBuilderCache.Return(output);
         }
+    }
+
+    internal static string[] PromptText(PromptLayout layout, BlockContext context, string symbol) {
+        return [Vt.Sgr(SymbolColor(layout, context), System.Drawing.Color.Empty) + symbol + Vt.Reset,
+            Vt.Sgr((TerminalColor)ConsoleColor.Red, System.Drawing.Color.Empty) + symbol + Vt.Reset];
+    }
+
+    // Refit the cached transient frame after a resize without evaluating providers again.
+    internal static (string Prompt, string[] Text) FitTransient(string prompt, string[] text, int width) {
+        string prefix = prompt.EndsWith(text[0], StringComparison.Ordinal) ? prompt[..^text[0].Length] : string.Empty;
+        int available = Math.Max(1, width - 1);
+        string[] fitted = [TerminalText.Clip(text[0], available).Sequence, TerminalText.Clip(text[1], available).Sequence];
+        return (TerminalText.Clip(prefix, Math.Max(0, available - TerminalText.Measure(fitted[0]))).Sequence + fitted[0], fitted);
     }
 
     private static TerminalColor SymbolColor(PromptLayout layout, BlockContext context) =>

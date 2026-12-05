@@ -52,7 +52,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install build dependencies
+      - name: Check PowerShell version
         run: |
           $ErrorActionPreference = 'Stop'
           $manifest = Import-PowerShellDataFile ./module/StatusLine.psd1
@@ -60,12 +60,15 @@ jobs:
           if ($PSVersionTable.PSVersion -lt [version]$manifest.PowerShellVersion) {
               throw "The runner needs PowerShell $($manifest.PowerShellVersion) or newer."
           }
-          Install-Module InvokeBuild, Microsoft.PowerShell.PlatyPS, Pester -Repository PSGallery -Scope CurrentUser -Force -AllowClobber
 
       - name: Build and test
         run: |
           ./build.ps1 -Configuration Release
           exit $LASTEXITCODE
+
+      - name: Check native console lifecycle
+        if: matrix.os == 'windows-latest'
+        run: ./tests/Console/Invoke-TerminalLifecycle.ps1 -ModulePath ./output/StatusLine.psd1
 
       - name: Attach failed test results
         if: failure()
@@ -80,8 +83,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           $ErrorActionPreference = 'Stop'
-          Install-Module Microsoft.PowerShell.PSResourceGet -MinimumVersion 1.1.0 -Repository PSGallery -Scope CurrentUser -Force -AllowClobber
-          Import-Module Microsoft.PowerShell.PSResourceGet -MinimumVersion 1.1.0
+          $env:PSModulePath = (Join-Path $PWD '.tools' 'Modules') + [IO.Path]::PathSeparator + $env:PSModulePath
+          Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.2.0
           New-Item -Path ./artifacts -ItemType Directory -Force | Out-Null
           Compress-PSResource -Path ./output -DestinationPath ./artifacts
 

@@ -10,6 +10,8 @@ public sealed class PromptSession {
     private static readonly ConcurrentDictionary<Guid, PromptSession> Sessions = new();
     /// <summary>The most recent optional terminal-marker or cleanup write failure.</summary>
     public static string? LastTerminalError { get; private set; }
+    /// <summary>The most recent skipped or failed cosmetic prompt redraw; null after a successful redraw.</summary>
+    public static string? LastRedrawIssue { get; private set; }
     private PromptLayout layout;
     private readonly string? version;
     private readonly SessionState sessionState;
@@ -24,8 +26,9 @@ public sealed class PromptSession {
     private bool transient;
     private bool transientMarks;
     private string? transientPrompt;
-    private int? drawnRows;
+    private string[]? transientPromptText;
     private int drawnWidth;
+    private int drawnHeight;
     private bool resizing;
     private bool reading;
     private bool idleRefresh;
@@ -46,9 +49,10 @@ public sealed class PromptSession {
         var session = new PromptSession(configuration, version, sessionState);
         Disable(runspace);
         LastTerminalError = null;
+        LastRedrawIssue = null;
         Sessions[runspace.InstanceId] = session;
         try {
-            session.installation = ScriptBlock.Create(InstallScript).Invoke(configuration.Transient)[0];
+            session.installation = ScriptBlock.Create(InstallScript).Invoke(configuration.Transient, session.layout.Rows, session.layout.Symbol)[0];
             session.idleRefresh = session.installation.Properties["IdleRefresh"]?.Value is true;
             if (session.idleRefresh) {
                 ForegroundRefresh.Attach(runspace.InstanceId, runspace.Events, ForegroundRefresh.Consumer.Prompt);
@@ -93,15 +97,16 @@ public sealed class PromptSession {
     public static bool IsTransientEnabled(Runspace runspace) =>
         Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) && session.layout.Configuration.Transient;
 
-    /// <summary>Checks for a width change on the foreground reader's idle event.</summary>
-    public static bool BeginResize(Runspace runspace) {
+    /// <summary>Checks for a geometry or Vi mode change on the foreground reader's idle event.</summary>
+    public static bool BeginResize(Runspace runspace) => BeginResize(runspace, Terminal.Width, Terminal.Height);
+
+    internal static bool BeginResize(Runspace runspace, int width, int height) {
         if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) || !session.reading || session.transient ||
             session.drawnWidth == 0) {
             return false;
         }
-        int width = Terminal.Width;
         string? mode = EditorContext.Get(runspace.InstanceId)?.ViMode;
-        if (session.drawnWidth == width && session.viMode == mode) {
+        if (session.drawnWidth == width && session.drawnHeight == height && session.viMode == mode) {
             return false;
         }
         session.resizing = true;
@@ -116,25 +121,25 @@ public sealed class PromptSession {
         }
     }
 
-    /// <summary>Redraws the editing prompt after a width or Vi mode change; called from the foreground refresh tick.</summary>
-    internal static void RefreshIdle(Runspace runspace, PSReadLineRepaint editor) {
+    /// <summary>Lets PSReadLine repaint at its own prompt anchor from a foreground reader wake-up.</summary>
+    internal static void RefreshIdle(Runspace runspace) {
         if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) || !session.idleRefresh || !BeginResize(runspace)) {
             return;
         }
+        int previousWidth = session.drawnWidth;
+        int previousHeight = session.drawnHeight;
         try {
-            if (GetEditorPromptRow(session, editor, Console.WindowTop, Console.BufferHeight) is int row) {
-                Console.SetCursorPosition(0, row);
-                Console.Write("\e[0J");
-                editor.InvokePrompt(row);
-                editor.Repaint();
+            if (session.installation?.Properties["Repaint"]?.Value is ScriptBlock repaint) {
+                repaint.Invoke();
+                LastRedrawIssue = null;
             }
         }
         catch (Exception exception) when (exception is not OutOfMemoryException) {
-            // A cosmetic redraw must never break input; PSReadLine repaints on the next key.
+            LastRedrawIssue = exception.Message;
+            session.drawnWidth = previousWidth;
+            session.drawnHeight = previousHeight;
         }
-        finally {
-            EndResize(runspace);
-        }
+        finally { EndResize(runspace); }
     }
 
     internal static bool NeedsEditorContext(Guid owner) => Sessions.TryGetValue(owner, out PromptSession? session) &&
@@ -209,7 +214,30 @@ public sealed class PromptSession {
 
     /// <summary>Renders the installed prompt from caller-captured success, location, and history.</summary>
     public static string Render(Runspace runspace, bool success, object? exitCode, PathInfo location, HistoryInfo? history, int? errorCount = null, long? invocationHistoryId = null) {
+        Terminal.CaptureSize();
         int width = Terminal.Width;
+        if (Sessions.TryGetValue(runspace.InstanceId, out PromptSession? transientSession) && transientSession.transient) {
+            string compact;
+            string[] text;
+            if (transientSession.transientPrompt is { } cached && transientSession.transientPromptText is { } cachedText) {
+                compact = cached;
+                text = cachedText;
+            }
+            else {
+                var fallbackContext = new BlockContext { State = transientSession.snapshot };
+                compact = PromptRenderer.Render(transientSession.layout, fallbackContext, width, true, out string symbol, includeTransientBlocks: false);
+                text = PromptRenderer.PromptText(transientSession.layout, fallbackContext, symbol);
+            }
+            if (width != transientSession.drawnWidth) {
+                (compact, text) = PromptRenderer.FitTransient(compact, text, width);
+            }
+            UpdatePromptOptions(transientSession, 1, text);
+            if (!transientSession.transientMarks) {
+                return compact;
+            }
+            transientSession.promptMarked = true;
+            return transientSession.profile.PromptStart + compact + transientSession.profile.CommandStart;
+        }
         if (Sessions.TryGetValue(runspace.InstanceId, out PromptSession? resizingSession) &&
             (resizingSession.resizing || resizingSession.reading)) {
             var resizeContext = new BlockContext { State = resizingSession.snapshot, IconSet = resizingSession.layout.Configuration.IconSet,
@@ -218,26 +246,19 @@ public sealed class PromptSession {
             resizeContext = resizeContext with { RunspaceId = runspace.InstanceId, State = resizeContext.State with {
                 ViMode = input?.ViMode,
             } };
-            string resized = PromptRenderer.Render(resizingSession.layout, resizeContext, width, transient: false);
+            string resized = PromptRenderer.Render(resizingSession.layout, resizeContext, width, false, out string resizedSymbol);
             resizingSession.drawnWidth = width;
-            resizingSession.drawnRows = resizingSession.layout.Rows;
+            resizingSession.drawnHeight = Terminal.Height;
+            UpdatePromptOptions(resizingSession, resizingSession.layout.Rows, PromptRenderer.PromptText(resizingSession.layout, resizeContext, resizedSymbol));
             resizingSession.viMode = input?.ViMode;
-            resizingSession.transientPrompt = PromptRenderer.Render(resizingSession.layout, resizeContext, width, transient: true);
+            resizingSession.transientPrompt = PromptRenderer.Render(resizingSession.layout, resizeContext, width, true, out string transientSymbol);
+            resizingSession.transientPromptText = PromptRenderer.PromptText(resizingSession.layout, resizeContext, transientSymbol);
             return resized;
         }
         StatusLineActivity.BeginPrompt(runspace.InstanceId);
         StatusLineActivity.PromptReady(runspace.InstanceId);
         if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session)) {
             return "> ";
-        }
-
-        if (session.transient) {
-            string compact = session.transientPrompt ?? PromptRenderer.Render(session.layout, new BlockContext(), width, transient: true, includeTransientBlocks: false);
-            if (!session.transientMarks) {
-                return compact;
-            }
-            session.promptMarked = true;
-            return session.profile.PromptStart + compact + session.profile.CommandStart;
         }
 
         int? completedCode = null;
@@ -280,11 +301,13 @@ public sealed class PromptSession {
         StatusLineUpdater.UpdateSnapshot(runspace.InstanceId, state);
         StatusLineUpdater.Wake();
         var context = new BlockContext { State = state, IconSet = session.layout.Configuration.IconSet, PowerShellVersion = session.version, SlowProviderWait = TimeSpan.Zero };
-        string prompt = PromptRenderer.Render(session.layout, context, width, transient: false);
-        session.drawnRows = session.layout.Rows;
+        string prompt = PromptRenderer.Render(session.layout, context, width, false, out string promptSymbol);
         session.drawnWidth = width;
+        session.drawnHeight = Terminal.Height;
+        UpdatePromptOptions(session, session.layout.Rows, PromptRenderer.PromptText(session.layout, context, promptSymbol));
         if (session.layout.Configuration.Transient) {
-            session.transientPrompt = PromptRenderer.Render(session.layout, context, width, transient: true);
+            session.transientPrompt = PromptRenderer.Render(session.layout, context, width, true, out string transientSymbol);
+            session.transientPromptText = PromptRenderer.PromptText(session.layout, context, transientSymbol);
         }
 
         // Windows Terminal creates a scrollbar entry at prompt start, even for input that never runs.
@@ -325,49 +348,25 @@ public sealed class PromptSession {
         }
     }
 
-    /// <summary>Returns a safe redraw row after acceptance, or null when layout is uncertain.</summary>
-    public static int? GetTransientRow(Runspace runspace, string line, int inputColumn, int width, int endRow, string continuation) {
-        if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) || !session.layout.Configuration.Transient) {
-            return null;
+    /// <summary>Records a failed cosmetic redraw without writing into the editor.</summary>
+    public static void ReportRedrawIssue(string? issue) => LastRedrawIssue = issue;
+
+    private static void UpdatePromptOptions(PromptSession session, int rows, string[] promptText) {
+        if (session.installation?.Properties["Options"]?.Value is not { } options ||
+            session.installation.Properties["OptionState"]?.Value is not { } state) { return; }
+        // These are supported, public PSReadLine options, also exposed by Set-PSReadLineOption.
+        PSObject optionObject = PSObject.AsPSObject(options);
+        PSObject ownership = PSObject.AsPSObject(state);
+        PSPropertyInfo count = optionObject.Properties["ExtraPromptLineCount"];
+        if (Equals(count.Value, ownership.Properties["OwnedRows"].Value)) {
+            count.Value = rows - 1;
+            ownership.Properties["OwnedRows"].Value = rows - 1;
         }
-
-        return TransientPromptLayout.GetRow(line, inputColumn, width, endRow,
-            (session.drawnRows ?? session.layout.Rows) - 1, continuation);
-    }
-
-    /// <summary>Returns the cached PSReadLine callback that finishes a deferred repaint, if supported.</summary>
-    public static Func<bool>? GetDeferredRepaint(Type editorType) => PSReadLineRepaint.Get(editorType)?.Repaint;
-
-    /// <summary>Whether an idle refresh may repaint the editor's current input.</summary>
-    public static bool CanRefreshPrompt(Type editorType) => PSReadLineRepaint.Get(editorType)?.IsEditing() == true;
-
-    /// <summary>Uses the editor's input row, reconciling resize coordinates before idle redraws.</summary>
-    public static int? GetEditorPromptRow(Runspace runspace, Type editorType, int firstVisibleRow, int endRow) =>
-        Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session) && PSReadLineRepaint.Get(editorType) is { } editor
-            ? GetEditorPromptRow(session, editor, firstVisibleRow, endRow) : null;
-
-    private static int? GetEditorPromptRow(PromptSession session, PSReadLineRepaint editor, int firstVisibleRow, int endRow) {
-        if (editor.GetInitialRow(synchronize: session.reading) is not int inputRow) {
-            return null;
+        PSPropertyInfo text = optionObject.Properties["PromptText"];
+        if (ReferenceEquals(text.Value, ownership.Properties["OwnedText"].Value)) {
+            text.Value = promptText;
+            ownership.Properties["OwnedText"].Value = promptText;
         }
-
-        int row = inputRow - ((session.drawnRows ?? session.layout.Rows) - 1);
-        return row >= firstVisibleRow && row < endRow ? row : null;
-    }
-
-    /// <summary>Restores visible accepted input if the editor cannot finish painting it.</summary>
-    public static string GetRepaintRecovery(Runspace runspace, string line, string continuation) {
-        if (!Sessions.TryGetValue(runspace.InstanceId, out PromptSession? session)) {
-            return string.Empty;
-        }
-
-        string compact = session.transientPrompt ?? session.layout.TransientSymbol;
-        if (session.transientMarks) {
-            session.promptMarked = true;
-            compact = session.profile.PromptStart + compact + session.profile.CommandStart;
-        }
-        string prefix = "\r\n" + TerminalText.Sanitize(continuation, keepStyles: false);
-        return compact + string.Join(prefix, line.Split('\n').Select(text => TerminalText.Sanitize(text, keepStyles: false))) + "\r\n\e[?25h";
     }
 
     /// <summary>Marks command execution after ReadLine has accepted a complete line.</summary>
@@ -409,25 +408,20 @@ public sealed class PromptSession {
     }
 
     private const string InstallScript = """
-        param($transient)
+        param($transient, $rows, $symbol)
         $oldPrompt = $function:global:prompt
         $oldReadLine = $function:global:PSConsoleHostReadLine
         $options = $null
-        $oldPromptText = $null
-        $emptyPromptText = $null
-        $finishRepaint = $null
-        $editorType = $null
+        $optionState = $null
+        $handlers = @()
         if (Get-Module PSReadLine) {
             $options = Get-PSReadLineOption
-            $oldPromptText = $options.PromptText
-            # An explicit empty suffix also prevents first-read automatic inference.
-            $emptyPromptText = [string[]]@('')
-            $options.PromptText = $emptyPromptText
-            try {
-                $editorType = [Microsoft.PowerShell.PSConsoleReadLine]
-                $finishRepaint = [StatusLine.PromptSession]::GetDeferredRepaint($editorType)
+            $ownedText = [string[]]@($symbol)
+            $optionState = [pscustomobject]@{
+                OriginalRows = $options.ExtraPromptLineCount; OwnedRows = $rows - 1
+                OriginalText = $options.PromptText; OwnedText = $ownedText
             }
-            catch { $finishRepaint = $null }
+            Set-PSReadLineOption -ExtraPromptLineCount ($rows - 1) -PromptText $ownedText
         }
         elseif ($transient) { Write-Warning 'Transient prompt requires PSReadLine to be loaded.' }
         $prompt = {
@@ -440,24 +434,31 @@ public sealed class PromptSession {
                 (Microsoft.PowerShell.Core\Get-History -Count 1), $sessionErrors, $MyInvocation.HistoryId)
         }
         Set-Item function:global:prompt $prompt
-        $readLine = $null
-        # Idle resize redraws run from the shared foreground refresh tick (ForegroundRefresh).
-        $idleRefresh = [bool]($oldReadLine -and $finishRepaint -and -not $options.ScreenReaderModeEnabled -and
+        $repaint = {
+            $text = $null
+            $cursor = 0
+            [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$text, [ref]$cursor)
+            # An empty buffer's current cursor is its input anchor, including restored scrollback.
+            if ($text.Length -eq 0) {
+                $row = [Console]::GetCursorPosition().Item2 - $options.ExtraPromptLineCount
+                if ($row -lt [Console]::WindowTop) { throw 'The prompt origin is outside the visible buffer.' }
+                [Console]::SetCursorPosition(0, $row)
+                [Console]::Write("`e[0J")
+                [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, $row)
+            }
+            else {
+                # Public cursor movement reconciles PSReadLine's pending resize without editing text.
+                [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($cursor)
+                [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt()
+            }
+        }.GetNewClosure()
+        $idleRefresh = [bool]($oldReadLine -and $options -and -not $options.ScreenReaderModeEnabled -and
             -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)
+        $readLine = $null
         if ($oldReadLine) {
             $readLine = {
                 $runspace = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace
-                $transient = [StatusLine.PromptSession]::IsTransientEnabled($runspace)
                 [StatusLine.StatusLineActivity]::BeginReadLine($runspace.InstanceId)
-                $position = $null
-                $width = 0
-                if ($transient -and $finishRepaint -and -not $options.ScreenReaderModeEnabled -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
-                    try {
-                        $position = [Console]::GetCursorPosition()
-                        $width = [Console]::BufferWidth
-                    }
-                    catch { $position = $null }
-                }
                 try {
                     [StatusLine.PromptSession]::SetReading($runspace, $true)
                     $line = & $oldReadLine
@@ -466,58 +467,90 @@ public sealed class PromptSession {
                     [StatusLine.PromptSession]::SetReading($runspace, $false)
                     [StatusLine.StatusLineActivity]::EndReadLine($runspace.InstanceId)
                 }
-                if ($null -ne $position -and $null -ne $line -and [Console]::BufferWidth -eq $width) {
-                    # A failed cosmetic redraw must never lose the accepted line; the error stays in $Error.
-                    try {
-                        $endPosition = [Console]::GetCursorPosition()
-                        $editorLine = $null
-                        $editorCursor = 0
-                        [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$editorLine, [ref]$editorCursor)
-                        if ($endPosition.Item1 -eq 0 -and $editorLine -ceq $line -and $editorCursor -eq $line.Length) {
-                            $row = [StatusLine.PromptSession]::GetTransientRow($runspace, $line, $position.Item1, $width, $endPosition.Item2, $options.ContinuationPrompt)
-                            if ($null -eq $row) {
-                                $row = [StatusLine.PromptSession]::GetEditorPromptRow($runspace, $editorType, [Console]::WindowTop, $endPosition.Item2)
-                            }
-                            if ($null -ne $row -and [StatusLine.PromptSession]::TryBeginTransient($runspace, $line)) {
-                                try {
-                                    $rowsUp = $endPosition.Item2 - $row
-                                    [Console]::Write("`r`e[${rowsUp}A`e[0J")
-                                    $painted = $false
-                                    try {
-                                        [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, [int]$row)
-                                        # InvokePrompt may defer rendering when paste keystrokes are queued.
-                                        $painted = $finishRepaint.Invoke()
-                                    }
-                                    catch { }
-                                    if ($painted) {
-                                        [Console]::Write("`e[0J`r`n")
-                                    }
-                                    else {
-                                        [Console]::SetCursorPosition(0, [int]$row)
-                                        $recovery = [StatusLine.PromptSession]::GetRepaintRecovery($runspace, $line, $options.ContinuationPrompt)
-                                        [Console]::Write("`e[0J" + $recovery)
-                                    }
-                                }
-                                finally { [StatusLine.PromptSession]::EndTransient($runspace) }
-                            }
-                        }
-                    }
-                    catch { }
-                }
-                [StatusLine.PromptSession]::CommandAccepted([System.Management.Automation.Runspaces.Runspace]::DefaultRunspace, $line)
+                [StatusLine.PromptSession]::CommandAccepted($runspace, $line)
                 $line
             }.GetNewClosure()
             Set-Item function:global:PSConsoleHostReadLine $readLine
         }
-        [pscustomobject]@{ OldPrompt = $oldPrompt; Prompt = $prompt; OldReadLine = $oldReadLine; ReadLine = $readLine; Options = $options; OldPromptText = $oldPromptText; EmptyPromptText = $emptyPromptText; IdleRefresh = $idleRefresh }
+        if ($options -and -not $options.ScreenReaderModeEnabled) {
+            # Custom scripts and validating handlers retain their existing semantics.
+            # They can opt into transience through TryBeginTransient/EndTransient around InvokePrompt.
+            $nativeFunctions = @('AcceptLine', 'ViAcceptLine', 'AcceptAndGetNext', 'CancelLine', 'CopyOrCancelLine')
+            foreach ($handler in (Get-PSReadLineKeyHandler -Bound | Where-Object Function -in $nativeFunctions)) {
+                $nativeFunction = $handler.Function
+                $cancelling = $nativeFunction -in 'CancelLine', 'CopyOrCancelLine'
+                $name = $(if ($cancelling) { 'StatusLineCancel_' } else { 'StatusLineAccept_' }) + [guid]::NewGuid().ToString('N')
+                $callback = {
+                    param($key, $arg)
+                    $runspace = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace
+                    try {
+                        $eligible = $true
+                        $text = ''
+                        if ($cancelling) {
+                            $selectionStart = -1
+                            $selectionLength = 0
+                            [Microsoft.PowerShell.PSConsoleReadLine]::GetSelectionState([ref]$selectionStart, [ref]$selectionLength)
+                            $eligible = $nativeFunction -eq 'CancelLine' -or $selectionStart -lt 0
+                        }
+                        else {
+                            $ast = $null
+                            $tokens = $null
+                            $parseErrors = $null
+                            $cursor = 0
+                            [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$ast, [ref]$tokens, [ref]$parseErrors, [ref]$cursor)
+                            $eligible = -not @($parseErrors | Where-Object IncompleteInput).Count
+                            $text = $ast.Extent.Text
+                        }
+                        if ($eligible -and [StatusLine.PromptSession]::IsTransientEnabled($runspace) -and
+                            [StatusLine.PromptSession]::TryBeginTransient($runspace, $text)) {
+                            [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt()
+                            [StatusLine.PromptSession]::ReportRedrawIssue($null)
+                        }
+                    }
+                    catch { [StatusLine.PromptSession]::ReportRedrawIssue($_.Exception.Message) }
+                    finally {
+                        try {
+                            if ($eligible) { [StatusLine.PromptSession]::SetReading($runspace, $false) }
+                            # Acceptance/cancellation forces deferred paste rendering inside PSReadLine.
+                            switch ($nativeFunction) {
+                                'AcceptLine' { [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine($key, $arg) }
+                                'ViAcceptLine' { [Microsoft.PowerShell.PSConsoleReadLine]::ViAcceptLine($key, $arg) }
+                                'AcceptAndGetNext' { [Microsoft.PowerShell.PSConsoleReadLine]::AcceptAndGetNext($key, $arg) }
+                                'CancelLine' { [Microsoft.PowerShell.PSConsoleReadLine]::CancelLine($key, $arg) }
+                                'CopyOrCancelLine' { [Microsoft.PowerShell.PSConsoleReadLine]::CopyOrCancelLine($key, $arg) }
+                            }
+                        }
+                        finally { [StatusLine.PromptSession]::EndTransient($runspace) }
+                    }
+                }.GetNewClosure()
+                $binding = @{ Chord = $handler.Key.Trim([char[]]'<>'); ScriptBlock = $callback; BriefDescription = $name }
+                if ($options.EditMode -eq 'Vi') { $binding.ViMode = if ($handler.Key.StartsWith('<')) { 'Command' } else { 'Insert' } }
+                Set-PSReadLineKeyHandler @binding
+                $handlers += [pscustomobject]@{ Key = $handler.Key; Chord = $binding.Chord; ViMode = $binding.ViMode; Function = $nativeFunction; Name = $name }
+            }
+        }
+        [pscustomobject]@{ OldPrompt = $oldPrompt; Prompt = $prompt; OldReadLine = $oldReadLine; ReadLine = $readLine; Options = $options; OptionState = $optionState; IdleRefresh = $idleRefresh; Handlers = $handlers; Repaint = $repaint }
         """;
 
     private const string UninstallScript = """
         param($installation)
         $ownsPrompt = $function:global:prompt -eq $installation.Prompt
-        if ($ownsPrompt -and $installation.Options -and
-            [object]::ReferenceEquals($installation.Options.PromptText, $installation.EmptyPromptText)) {
-            $installation.Options.PromptText = $installation.OldPromptText
+        if ($ownsPrompt -and $installation.OptionState) {
+            $state = $installation.OptionState
+            if ($installation.Options.ExtraPromptLineCount -eq $state.OwnedRows) {
+                $installation.Options.ExtraPromptLineCount = $state.OriginalRows
+            }
+            if ([object]::ReferenceEquals($installation.Options.PromptText, $state.OwnedText)) {
+                $installation.Options.PromptText = $state.OriginalText
+            }
+        }
+        foreach ($saved in $installation.Handlers) {
+            $current = Get-PSReadLineKeyHandler -Chord $saved.Chord | Where-Object Key -CEQ $saved.Key
+            if ($current.Function -eq $saved.Name) {
+                $binding = @{ Chord = $saved.Chord; Function = $saved.Function }
+                if ($saved.ViMode) { $binding.ViMode = $saved.ViMode }
+                Set-PSReadLineKeyHandler @binding
+            }
         }
         if ($ownsPrompt) {
             if ($installation.OldPrompt) { Set-Item function:global:prompt $installation.OldPrompt }

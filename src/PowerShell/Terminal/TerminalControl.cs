@@ -13,6 +13,8 @@ public static class TerminalControl {
     public static string BlocksSequence(StatusLineBlock[] blocks, BlockRenderOptions? options = null) {
         ArgumentNullException.ThrowIfNull(blocks);
         options ??= new();
+        // This one-shot entry point runs on its caller, outside the background updater.
+        if (options.Width is null) { Terminal.CaptureSize(); }
         int width = options.Width ?? Terminal.Width;
         ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(width, 32767);

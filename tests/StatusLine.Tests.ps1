@@ -71,12 +71,14 @@ Describe 'Statusline output and lifecycle' -Tag Lifecycle {
             Enable-StatusLine -Block $timerTest -Force -IntervalMilliseconds 100 -IdleTimeoutSeconds 0
             # Exercise both paths regardless of whether Pester was launched from a terminal or a pipe.
             Set-TestHostDeferral -Deferred:$DeferHost
+            [StatusLine.StatusLineActivity]::BeginReadLine([runspace]::DefaultRunspace.InstanceId)
             Wait-RefreshCondition {
                 $null = $ExecutionContext.Events.GenerateEvent('StatusLine.ForegroundRefresh', $null, @(), $null, $true, $true)
                 [regex]::Matches($writer.ToString(), '\x1b\[2K').Count -gt 1
             }
         }
         finally {
+            [StatusLine.StatusLineActivity]::EndReadLine([runspace]::DefaultRunspace.InstanceId)
             Disable-StatusLine -Force
             [Console]::SetOut($original)
             $timerTest.Dispose()

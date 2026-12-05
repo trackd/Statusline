@@ -31,17 +31,25 @@ Describe 'Terminal-specific command boundaries' -Tag Lifecycle {
         $rendered | Should -Match '\x1b\[0;91;49m>> '
     }
 
-    It 'restores multiline accepted input without replaying control sequences after a repaint failure' {
-        Enable-Prompt -Left @() -Right @() -Transient -TransientSymbol 'tiny> ' -ShellIntegration None
-        $runspace = [runspace]::DefaultRunspace
+    It 'leaves custom reader input untouched without replaying it to the console' {
+        $previousReader = $function:global:PSConsoleHostReadLine
+        $originalOutput = [Console]::Out
+        $writer = [IO.StringWriter]::new()
         $line = "if (`$true) {`n    Write-Output 'Malmö'`e[2J`n}"
-        [StatusLine.PromptSession]::TryBeginTransient($runspace, $line) | Should -BeTrue
         try {
-            $recovery = [StatusLine.PromptSession]::GetRepaintRecovery($runspace, $line, '>> ')
-            $recovery | Should -BeExactly "tiny> if (`$true) {`r`n>>     Write-Output 'Malmö' `r`n>> }`r`n`e[?25h"
+            $function:global:PSConsoleHostReadLine = { $line }.GetNewClosure()
+            Enable-Prompt -Left @() -Right @() -Transient -ShellIntegration None
+            [Console]::SetOut($writer)
+            PSConsoleHostReadLine | Should -BeExactly $line
+            $writer.ToString() | Should -BeExactly ''
         }
-        finally { [StatusLine.PromptSession]::EndTransient($runspace) }
+        finally {
+            Disable-Prompt
+            [Console]::SetOut($originalOutput)
+            $function:global:PSConsoleHostReadLine = $previousReader
+        }
     }
+
     It 'reports optional terminal progress outside command output (<Protocol>, <Enabled>)' -ForEach @(
         @{ Protocol = 'Osc133'; Enabled = $true; Number = 133 }
         @{ Protocol = 'Osc633'; Enabled = $true; Number = 633 }

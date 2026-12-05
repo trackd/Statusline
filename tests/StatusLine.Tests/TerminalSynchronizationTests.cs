@@ -12,38 +12,26 @@ public sealed class TerminalSynchronizationCollection;
 [Collection("Terminal synchronization")]
 public sealed class TerminalSynchronizationTests {
     [Fact]
-    public void WidthWaitsForConsoleOutputBeforeQueryingDimensions() {
-        using var completed = new ManualResetEventSlim();
-        int width = 0;
-        Exception? failure = null;
-        var reader = new Thread(() => {
-            try {
-                width = Terminal.Width;
-            }
-            catch (Exception exception) {
-                failure = exception;
-            }
-            finally {
-                completed.Set();
-            }
-        }) { IsBackground = true };
-
+    public void WorkerReadsPublishedGeometryWithoutQueryingTheConsole() {
+        int originalWidth = Terminal.Width;
+        int originalHeight = Terminal.Height;
         try {
-            lock (Console.Out) {
-                reader.Start();
-                Assert.True(SpinWait.SpinUntil(() => completed.IsSet ||
-                    (reader.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(5)),
-                    "The width reader did not reach the output lock.");
-                Assert.False(completed.IsSet, "The dimension query bypassed the output lock.");
-            }
+            Terminal.PublishSize(73, 21);
+            int width = 0, height = 0;
+            AssertCompletesWhileOutputLocked(() => { width = Terminal.Width; height = Terminal.Height; });
+            Assert.Equal(73, width);
+            Assert.Equal(21, height);
+        }
+        finally { Terminal.PublishSize(originalWidth, originalHeight); }
+    }
 
-            Assert.True(completed.Wait(TimeSpan.FromSeconds(5)), "The width reader did not resume after output unlocked.");
-            Assert.Null(failure);
-            Assert.True(width > 0);
-        }
-        finally {
-            reader.Join(TimeSpan.FromSeconds(5));
-        }
+    [Fact]
+    public void ActiveBlockCollectionUsesPublishedGeometry() {
+        using var definition = new StatusLineBlockDefinition("clock", "", TimeSpan.Zero, StatusLineBlockKind.Clock);
+        UpdaterOptions options = Options() with { Selection = BlockSelector.Parse([definition]) };
+        using var state = new UpdaterState(options, "");
+        MethodInfo collect = typeof(StatusLineUpdater).GetMethod("CreateBlocks", BindingFlags.Static | BindingFlags.NonPublic)!;
+        AssertCompletesWhileOutputLocked(() => collect.Invoke(null, [options]));
     }
 
     [Theory]
@@ -125,6 +113,52 @@ public sealed class TerminalSynchronizationTests {
         }
     }
 
+    [Fact]
+    public void IdleResizeResumesAndRepaintsStatusFrame() {
+        UpdaterOptions options = Options() with { IdleTimeoutSeconds = 60 };
+        using var state = new UpdaterState(options, "idle");
+        var output = new StatusLineOutput(options, true, CancellationToken.None);
+        int width = Terminal.Width;
+        output.Render([], width + 10, StatusLineFraming.HostWritable);
+        Assert.True(StatusLineUpdater.IsIdle);
+
+        output.FlushPending();
+
+        Assert.False(StatusLineUpdater.IsIdle);
+        TextWriter previous = Console.Out;
+        using var capture = new StringWriter();
+        try {
+            Console.SetOut(capture);
+            output.Draw([], options);
+        }
+        finally {
+            Console.SetOut(previous);
+        }
+        Assert.Equal(width, output.Frame.ToString().Count(character => character == ' '));
+        Assert.Contains(output.Frame.ToString(), capture.ToString());
+    }
+
+    [Fact]
+    public void UnchangedWidthKeepsIdleStatusFramePaused() {
+        UpdaterOptions options = Options() with { IdleTimeoutSeconds = 60 };
+        using var state = new UpdaterState(options, "idle");
+        var output = new StatusLineOutput(options, true, CancellationToken.None);
+        output.Render([], Terminal.Width, StatusLineFraming.HostWritable);
+        string frame = output.Frame.ToString();
+        TextWriter previous = Console.Out;
+        using var capture = new StringWriter();
+        try {
+            Console.SetOut(capture);
+            output.FlushPending();
+        }
+        finally {
+            Console.SetOut(previous);
+        }
+        Assert.True(StatusLineUpdater.IsIdle);
+        Assert.Equal(frame, output.Frame.ToString());
+        Assert.Empty(capture.ToString());
+    }
+
     private static void AssertCompletesWhileOutputLocked(Action action) {
         Exception? failure = null;
         var worker = new Thread(() => {
@@ -163,7 +197,11 @@ public sealed class TerminalSynchronizationTests {
                 executing.SetValue(null, reason == "command");
                 Set("liveOptions", reason == "stale" ? options with { } : options);
                 Set("foregroundOutput", reason == "foreground");
-                Set("activity", new RefreshActivity(TimeSpan.Zero));
+                var activity = new RefreshActivity(TimeSpan.FromSeconds(options.IdleTimeoutSeconds));
+                if (reason == "idle") {
+                    typeof(RefreshActivity).GetField("idle", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(activity, 1);
+                }
+                Set("activity", activity);
                 Set("message", null);
                 Set("initialState", new StatusLineState());
             }

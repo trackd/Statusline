@@ -41,13 +41,21 @@ None.
 
 Installs an explicitly enabled shared-block prompt. Selecting right-hand or input-row blocks forces
 two rows: context above editable input. Otherwise Rows selects one or two rows. Transient
-orchestration wraps PSConsoleHostReadLine and redraws after the original reader returns.
-Key bindings and ExtraPromptLineCount remain unchanged. Installation temporarily
-sets PSReadLine PromptText to an empty suffix; disable restores it while still owned.
+replacement uses PSReadLine's public InvokePrompt before built-in acceptance or cancellation.
+Built-in acceptance and cancellation bindings are wrapped and restored while still owned;
+custom scripts and validating handlers retain their existing behavior. Installation maintains
+ExtraPromptLineCount and the normal/parse-error PromptText suffixes for the rendered prompt.
+Disable restores the previous options unless another tool has replaced them.
 Command facts and provider caches are shared with the independently running status-line timer.
 Null and invalid configurations are rejected. Failed configuration does not change shared directory
 depth. Optional terminal-marker write failures do not discard accepted input; the last failure is
 available through `[StatusLine.PromptSession]::LastTerminalError`.
+Cosmetic repaint failures are available through `[StatusLine.PromptSession]::LastRedrawIssue`.
+Console dimensions are sampled on the foreground thread; background providers and renderers
+use the last captured size. While PSReadLine owns input, a lightweight timer queues foreground
+wake-ups. Console size queries and public PSReadLine repaint calls run on the reader's runspace,
+including with typed input and after the status bar's idle timeout. Wake-ups stop when the reader
+accepts or cancels input. Active selections defer prompt repaint until the selection ends.
 
 Transient text inherits StartColor when a gradient is configured, otherwise the first segment accent of the last full prompt (built-in blue before the first full render). Its background stays unfilled and the style resets afterward. No providers run during transient rendering.
 
@@ -271,6 +279,8 @@ ParameterSets:
 
 Colors the normal and transient symbols green after success and red after failure. Use
 -ColorSymbolByExitCode:$false to override a configuration that enables this option.
+The normal color is also supplied through PSReadLine PromptText. Parse errors temporarily use
+a red suffix; correcting the input restores the previous command's symbol color.
 
 ```yaml
 Type: System.Management.Automation.SwitchParameter
@@ -663,17 +673,18 @@ HelpMessage: ''
 
 ### -Transient
 
-Compact accepted input, including multiline commands and blank lines, after the original reader
-returns. The transient redraw for blank input omits shell integration marks. PSReadLine redraws
-the input with its configured syntax colors.
+Compact input before built-in acceptance or cancellation, including complete multiline commands
+and blank lines. Incomplete input keeps the full prompt. Blank and canceled input omit transient
+shell integration marks. PSReadLine retains ownership of wrapping, predictions and syntax colors.
 In Windows Terminal, transient mode defers scrollbar marks until nonblank input is accepted.
 If the original input row is unavailable, the mark starts at the output boundary and the
 terminal cannot select the input from that mark.
-Acceptance occurs once; custom Enter and validation handlers remain installed. Prompt installation
-temporarily changes PSReadLine PromptText as described above. Requires a PSReadLine-backed original
-reader. Redirection, screen-reader mode, resizing, an off-screen prompt origin, and unavailable
-PSReadLine repaint internals retain the full prompt. If the editor cannot finish a redraw after
-the original prompt has been cleared, the accepted input is restored as plain text.
+Acceptance occurs once. Custom Enter and validation handlers remain installed; they can opt into
+replacement by calling `[StatusLine.PromptSession]::TryBeginTransient([runspace]::DefaultRunspace, $line)`
+before public `InvokePrompt()` and their acceptance operation, with `EndTransient` in a finally block.
+Validating handlers should request replacement only when their validation allows acceptance.
+Requires a PSReadLine-backed original reader. Screen-reader mode retains native editing bindings.
+Changing PSReadLine EditMode resets key bindings; run Enable-Prompt again after changing it.
 
 ```yaml
 Type: System.Management.Automation.SwitchParameter

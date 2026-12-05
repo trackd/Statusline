@@ -3,6 +3,30 @@ BeforeAll {
 }
 
 Describe 'Prompt rendering and lifecycle' -Tag Contract {
+    It 'detects a height-only change while input is idle' {
+        Import-Module PSReadLine
+        Enable-Prompt -Left @() -Right @() -Rows 2 -ShellIntegration None
+        $runspace = [runspace]::DefaultRunspace
+        try {
+            $null = & prompt
+            [StatusLine.PromptSession]::SetReading($runspace, $true)
+            $method = [StatusLine.PromptSession].GetMethod('BeginResize', [Reflection.BindingFlags]'Static,NonPublic')
+            $sessions = [StatusLine.PromptSession].GetField('Sessions', [Reflection.BindingFlags]'Static,NonPublic').GetValue($null)
+            $session = $sessions[$runspace.InstanceId]
+            $flags = [Reflection.BindingFlags]'Instance,NonPublic'
+            $width = [StatusLine.PromptSession].GetField('drawnWidth', $flags).GetValue($session)
+            $height = [StatusLine.PromptSession].GetField('drawnHeight', $flags).GetValue($session)
+            $method.Invoke($null, @($runspace, $width, ($height + 1))) | Should -BeTrue
+            $null = & prompt
+            [StatusLine.PromptSession]::EndResize($runspace)
+            [StatusLine.PromptSession]::BeginResize($runspace) | Should -BeFalse
+        }
+        finally {
+            [StatusLine.PromptSession]::SetReading($runspace, $false)
+            [StatusLine.PromptSession]::EndResize($runspace)
+            Disable-Prompt
+        }
+    }
     It 'refreshes a changed width once while the reader owns input' {
         Import-Module PSReadLine
         Enable-Prompt -Left @() -Right @() -Symbol 'full> ' -ShellIntegration None
@@ -96,7 +120,6 @@ Describe 'Prompt rendering and lifecycle' -Tag Contract {
                 Symbol = 'full> '; TransientSymbol = 'compact> '; Left = @(); Right = @(); Transient = $true
             }) -ShellIntegration Osc133
             $runspace = [runspace]::DefaultRunspace
-            [StatusLine.PromptSession]::GetTransientRow($runspace, $_, 6, 80, 10, '>> ') | Should -Be 9
             [StatusLine.PromptSession]::TryBeginTransient($runspace, $_) | Should -BeTrue
             ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly 'compact> '
         }
@@ -229,7 +252,7 @@ Describe 'Prompt rendering and lifecycle' -Tag Contract {
         finally { $function:global:prompt = $original }
     }
 
-    It 'uses a ReadLine wrapper without changing Enter and restores the extra line count' {
+    It 'restores acceptance bindings and the extra line count on disable' {
         Import-Module PSReadLine
         $original = $function:global:prompt
         $enter = Get-PSReadLineKeyHandler -Chord Enter
@@ -237,7 +260,7 @@ Describe 'Prompt rendering and lifecycle' -Tag Contract {
         $count = (Get-PSReadLineOption).ExtraPromptLineCount
         try {
             Enable-Prompt -Configuration ((New-TestPromptConfiguration @{ ContextSymbol = ''; InputLinePrefix = '';  Symbol = '> '; TransientSymbol = '> '; Transient = $false })) -Transient -ShellIntegration None
-            (Get-PSReadLineKeyHandler -Chord Enter).Function | Should -Be $enter.Function
+            (Get-PSReadLineKeyHandler -Chord Enter).Function | Should -Match '^StatusLineAccept_'
             $function:global:PSConsoleHostReadLine | Should -Not -Be $readLine
             Disable-Prompt
             (Get-PSReadLineKeyHandler -Chord Enter).Function | Should -Be $enter.Function

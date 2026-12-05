@@ -28,13 +28,13 @@ Describe 'Prompt input hook ownership' -Tag Contract {
         $function:global:PSConsoleHostReadLine = $originalReader
     }
 
-    It 'clears a previous prompt suffix and restores it on disable' {
+    It 'registers the actual prompt suffix and restores it on disable' {
         $options = Get-PSReadLineOption
         $options.PromptText = [string[]]@('previous> ', 'invalid> ')
         $previousText = $options.PromptText
         Enable-Prompt -Configuration $configuration
         $options.PromptText.Count | Should -Be 1
-        $options.PromptText[0] | Should -BeExactly ''
+        $options.PromptText[0] | Should -BeExactly ([StatusLine.Prompt]::Configuration.Symbol)
         Disable-Prompt
         [object]::ReferenceEquals($options.PromptText, $previousText) | Should -BeTrue
     }
@@ -48,25 +48,17 @@ Describe 'Prompt input hook ownership' -Tag Contract {
         Disable-Prompt
         [object]::ReferenceEquals($options.PromptText, $replacementText) | Should -BeTrue
     }
-    It 'keeps acceptance bindings unchanged while reading and calls the reader once' -ForEach @('Windows', 'Vi') {
+    It 'wraps built-in acceptance without replacing the reader result' -ForEach @('Windows', 'Vi') {
         Set-PSReadLineOption -EditMode $_
-        $probe = [pscustomobject]@{ Calls = 0; Handlers = @() }
-        $function:global:PSConsoleHostReadLine = {
-            $probe.Calls++
-            $probe.Handlers = @(Get-PSReadLineKeyHandler -Bound | Where-Object Function -eq 'StatusLineAcceptLine')
-            'reader result'
-        }.GetNewClosure()
-        $before = @(Get-PSReadLineKeyHandler -Bound | Where-Object Function -eq 'AcceptLine')
+        $probe = [pscustomobject]@{ Calls = 0 }
+        $function:global:PSConsoleHostReadLine = { $probe.Calls++; 'reader result' }.GetNewClosure()
+        $before = @(Get-PSReadLineKeyHandler -Chord Enter)
         Enable-Prompt -Configuration $configuration
-
-        (Get-PSReadLineKeyHandler -Bound | Where-Object Function -eq 'StatusLineAcceptLine') | Should -BeNullOrEmpty
-        $result = PSConsoleHostReadLine
-
-        $result | Should -BeExactly 'reader result'
+        @(Get-PSReadLineKeyHandler -Chord Enter | Where-Object Function -Match '^StatusLineAccept_').Count | Should -Be $before.Count
+        PSConsoleHostReadLine | Should -BeExactly 'reader result'
         $probe.Calls | Should -Be 1
-        $probe.Handlers.Count | Should -Be 0
-        (Get-PSReadLineKeyHandler -Bound | Where-Object Function -eq 'StatusLineAcceptLine') | Should -BeNullOrEmpty
-        @(Get-PSReadLineKeyHandler -Bound | Where-Object Function -eq 'AcceptLine').Count | Should -Be $before.Count
+        Disable-Prompt
+        @(Get-PSReadLineKeyHandler -Chord Enter).Function | Should -Be $before.Function
     }
 
     It 'preserves acceptance bindings when the reader throws' {
@@ -74,10 +66,10 @@ Describe 'Prompt input hook ownership' -Tag Contract {
         $function:global:PSConsoleHostReadLine = { throw 'reader failed' }
         Enable-Prompt -Configuration $configuration
         { PSConsoleHostReadLine } | Should -Throw '*reader failed*'
-        (Get-PSReadLineKeyHandler -Chord Enter).Function | Should -BeExactly 'AcceptLine'
+        (Get-PSReadLineKeyHandler -Chord Enter).Function | Should -Match '^StatusLineAccept_'
     }
 
-    It 'leaves the user extra line count unchanged with a two-row prompt' {
+    It 'owns the actual prompt line count and restores the previous value' {
         Set-PSReadLineOption -ExtraPromptLineCount 4
         $configuration = (New-TestPromptConfiguration @{
             Right = @('Duration')
@@ -86,11 +78,82 @@ Describe 'Prompt input hook ownership' -Tag Contract {
             ShellIntegration = 'None'
         })
         Enable-Prompt -Configuration $configuration
-        (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 4
+        (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 1
         $null = & prompt
-        (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 4
+        (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 1
+        [StatusLine.PromptSession]::BeginTransient([runspace]::DefaultRunspace)
+        try {
+            $null = & prompt
+            (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 0
+        }
+        finally { [StatusLine.PromptSession]::EndTransient([runspace]::DefaultRunspace) }
+        $null = & prompt
+        (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 1
         Disable-Prompt
         (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 4
+    }
+
+    It 'preserves line count metadata replaced by another tool' {
+        Enable-Prompt -Configuration $configuration
+        Set-PSReadLineOption -ExtraPromptLineCount 7
+        $null = & prompt
+        Disable-Prompt
+        (Get-PSReadLineOption).ExtraPromptLineCount | Should -Be 7
+    }
+
+    It 'renders the compact prompt while the reader still owns input' {
+        Enable-Prompt -Left @() -Right @() -Rows 2 -Symbol 'full> ' -TransientSymbol 'compact> ' -Transient -ShellIntegration None
+        $runspace = [runspace]::DefaultRunspace
+        $null = & prompt
+        try {
+            [StatusLine.PromptSession]::SetReading($runspace, $true)
+            [StatusLine.PromptSession]::TryBeginTransient($runspace, '') | Should -BeTrue
+            ((& prompt) -replace '\x1b\[[0-9;]*m') | Should -BeExactly 'compact> '
+        }
+        finally {
+            [StatusLine.PromptSession]::EndTransient($runspace)
+            [StatusLine.PromptSession]::SetReading($runspace, $false)
+        }
+    }
+
+    It 'restores built-in cancellation bindings and preserves custom replacements' {
+        Set-PSReadLineOption -EditMode Windows
+        Enable-Prompt -Configuration $configuration
+        (Get-PSReadLineKeyHandler -Chord Ctrl+c).Function | Should -Match '^StatusLineCancel_'
+        Disable-Prompt
+        (Get-PSReadLineKeyHandler -Chord Ctrl+c).Function | Should -BeExactly 'CopyOrCancelLine'
+        Enable-Prompt -Configuration $configuration
+        Set-PSReadLineKeyHandler -Chord Ctrl+c -BriefDescription CustomCancel -ScriptBlock { }
+        Disable-Prompt
+        (Get-PSReadLineKeyHandler -Chord Ctrl+c).Function | Should -BeExactly 'CustomCancel'
+        Enable-Prompt -Configuration $configuration
+        (Get-PSReadLineKeyHandler -Chord Ctrl+c).Function | Should -BeExactly 'CustomCancel'
+    }
+
+    It 'publishes exit-code colors and a parse-error variant through PromptText' {
+        Enable-Prompt -Left @() -Right @() -Symbol '> ' -TransientSymbol 'tiny> ' -ColorSymbolByExitCode -ShellIntegration None
+        $runspace = [runspace]::DefaultRunspace
+        $location = $ExecutionContext.SessionState.Path.CurrentLocation
+        [StatusLine.PromptSession]::CommandAccepted($runspace, 'failed')
+        $null = [StatusLine.PromptSession]::Render($runspace, $false, 1, $location, $null)
+        (Get-PSReadLineOption).PromptText[0] | Should -Match '\x1b\[0;91;49m> '
+        [StatusLine.PromptSession]::CommandAccepted($runspace, 'succeeded')
+        $null = [StatusLine.PromptSession]::Render($runspace, $true, 0, $location, $null)
+        (Get-PSReadLineOption).PromptText[0] | Should -Match '\x1b\[0;92;49m> '
+        (Get-PSReadLineOption).PromptText[1] | Should -Match '\x1b\[0;91;49m> '
+    }
+
+    It 'publishes the fallback suffix when configured input blocks are hidden' {
+        $hidden = New-StatusLineBlock -Kind Clock -MinimumWidth 32767
+        try {
+            Enable-Prompt -Left @() -Right @() -Input $hidden -Rows 2 -Symbol ' ' -TransientSymbol 'compact> ' -ShellIntegration None
+            $rendered = (& prompt) -replace '\x1b\[[0-9;]*m', ''
+            $rendered | Should -Match 'compact> $'
+            foreach ($variant in (Get-PSReadLineOption).PromptText) {
+                ($variant -replace '\x1b\[[0-9;]*m', '') | Should -BeExactly 'compact> '
+            }
+        }
+        finally { $hidden.Dispose() }
     }
 
     It 'preserves custom acceptance and validation handlers during reading' {

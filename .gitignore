@@ -336,6 +336,7 @@ FodyWeavers.xsd
 *.sln.iml
 
 # Module output directory
+/.tools/
 output/**
 bin/*
 bin
